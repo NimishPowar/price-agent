@@ -92,3 +92,9 @@ def test_consecutive_failures_notifies_on_third_run(tmp_path, monkeypatch):
         )
     assert len(notices) == 1
     assert "3 runs in a row" in notices[0]
+
+
+def test_clean_page_title_strips_retailer_suffix_and_truncates_on_word():
+    raw = "Ant Esports Universe Keyboard & Gaming Mouse Pad (Black) Price - Buy Online at Best Price in India"
+    cleaned = pa._clean_page_title(raw, "blinkit.com")
+    assert cleaned == "Ant Esports Universe Keyboard & Gaming Mouse Pad (Black)"

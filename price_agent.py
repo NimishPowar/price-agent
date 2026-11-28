@@ -911,9 +911,13 @@ def run_all(conn, products: list[Product], *, dry_run=False, use_llm=True, pause
 
 
 def _clean_page_title(title: str, fallback: str) -> str:
-    cleaned = re.sub(r"\s*[-|:]\s*(Amazon\.in|Flipkart\.com|Buy Online.*|Price in India.*)$", "", title or "",
-                     flags=re.IGNORECASE).strip()
-    return (cleaned[:60].strip() if len(cleaned) >= 3 else fallback)
+    cleaned = re.sub(
+        r"\s*(?:Price\s*[-|:].*|[-|:]\s*(?:Amazon\.in|Flipkart\.com|Blinkit|Buy Online.*|Price in India.*))$",
+        "", title or "", flags=re.IGNORECASE,
+    ).strip()
+    if len(cleaned) > 60:
+        cleaned = cleaned[:60].rsplit(" ", 1)[0].strip()
+    return cleaned if len(cleaned) >= 3 else fallback
 
 
 def _track_one(conn, path, item, reply, kw) -> None:
@@ -942,7 +946,7 @@ def _track_one(conn, path, item, reply, kw) -> None:
     if outcome["price"] is None:
         reply("I couldn't read a price yet. I'll keep trying on the scheduled runs. "
               "Adding a direct product link usually fixes this.")
-    else:
+    elif not outcome["alerted"]:
         reply(f"First check: ₹{outcome['price']:,.0f} -> {outcome['verdict']}.")
 
 
