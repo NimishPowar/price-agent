@@ -1,0 +1,17 @@
+# Secrets & local environment
+.env
+
+# Virtual environment
+.venv/
+venv/
+
+# Runtime & generated files
+price_tracker.db
+price_agent.log*
+products.json.tmp
+debug/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/

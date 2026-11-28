@@ -1,0 +1,104 @@
+# Price Agent: Buy vs. Wait
+
+A zero-cost Python agent that tracks product prices on Indian e-commerce sites, keeps a local price history in SQLite, asks Gemini whether to **BUY NOW** or **WAIT**, and sends alerts to Telegram (or WhatsApp via CallMeBot). You add products just by chatting with your bot. It runs from Windows Task Scheduler and uses no CPU or RAM between runs.
+
+```
+products.json ─► collect prices ─► SQLite history ─► stats (low/median/percentile)
+                 (URLs + DDG search)                          │
+        sale/launch web search ───────────────────────────────┤
+                                                              ▼
+                                          Gemini → BUY NOW / WAIT (rules fallback)
+                                                              ▼
+                                       price ≤ target or BUY NOW → Telegram / WhatsApp
+```
+
+## Setup (Windows, PowerShell)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+copy .env.example .env      # then fill in the keys
+```
+
+1. **Gemini key:** create one free at <https://aistudio.google.com/> and set `GEMINI_API_KEY`.
+2. **WhatsApp:** follow the activation steps at <https://www.callmebot.com/blog/free-api-whatsapp-messages/>, then set `CALLMEBOT_PHONE` (with country code) and `CALLMEBOT_APIKEY`.
+3. **Products:** edit `products.json`. Each product has `name`, `target_price` (INR), an optional search `query`, and optional direct `urls` (the most reliable source of prices).
+
+## Tell the agent what to track (Telegram chat)
+
+1. In Telegram, open **@BotFather**, send `/newbot`, follow the prompts, and copy the token into `TELEGRAM_BOT_TOKEN` in `.env`.
+2. Open your new bot, press **Start**, and send `hi`.
+3. Run `python price_agent.py --telegram-setup`. It prints your chat id. Put it in `TELEGRAM_CHAT_ID`.
+4. Run `python price_agent.py --test-telegram` to confirm.
+
+Then just message the bot:
+
+| You send | What happens |
+|---|---|
+| `Sony WH-1000XM5 under 22000` | Tracks it with a ₹22,000 target and checks it right away |
+| `I'm looking for iPhone 15 below 60k` | Same; understands `k` and `lakh` |
+| `Boat Airdopes 141` | No price given: finds the market price and sets the target 10% below it |
+| several lines in one message | Tracks each one (up to 8 per message) |
+| `/list`, `/target 2 20000`, `/remove 2`, `/check` | Show items, change a target, stop tracking, check all prices now |
+
+Only the chat id in `TELEGRAM_CHAT_ID` is obeyed. Messages from anyone else are ignored.
+
+Messages are picked up by a short job every 10 minutes (`setup_tasks.ps1` creates it), so replies are not instant. For instant replies while your PC is on, run `python price_agent.py --listen` in a terminal.
+
+Products are stored in `products.json`, which the chat and the command line both edit. You can also use `--add`, `--import-file`, `--list` and `--remove` (see `python price_agent.py --help`).
+
+## Run
+
+```powershell
+python price_agent.py --test-whatsapp        # verify alerts work
+python price_agent.py --dry-run              # full run, no WhatsApp message sent
+python price_agent.py --no-llm               # skip Gemini, rule-based verdict
+python price_agent.py --history "Sony WH-1000XM5"
+python price_agent.py                        # real run
+```
+
+Logs go to `price_agent.log`. Data is in `price_tracker.db` (tables: `prices`, `verdicts`).
+
+## Schedule it
+
+```powershell
+.\setup_tasks.ps1        # 09:00 and 19:00 price checks + a Telegram inbox check every 10 minutes
+Start-ScheduledTask -TaskName PriceAgent-Morning   # test, then read price_agent.log
+```
+
+The tasks run if a trigger was missed (laptop asleep) and are allowed on battery.
+
+## Tests
+
+```powershell
+pip install pytest
+pytest
+```
+
+The tests are fully offline (fake search and fetch functions) and cover price parsing, stats, verdict parsing, alert cooldown, the database, and the end-to-end flow.
+
+## Design decisions
+
+- **Statistics come from Python, reasoning comes from the LLM.** Lows, medians and percentiles are computed deterministically. Gemini only gets those numbers plus web evidence about sales and launches, which keeps the numbers out of the model's hands.
+- **LLM failure never breaks a run.** On quota errors or bad JSON the agent tries the next model, then falls back to a rule-based verdict (price at or below target means BUY NOW).
+- **Page prices beat snippet prices.** Prices parsed from a retailer page (JSON-LD, meta tags, Amazon selector) are preferred over prices scraped from search-result text. Every price must be plausible against your target, and the product name must match, which filters out accessories and EMI figures.
+- **Alert cooldown.** The same deal won't message you twice in 24 hours unless the price drops at least 2% more.
+- **Config via `.env`, no secrets in code.**
+
+## Known limitations
+
+- **Scraping is brittle.** Amazon and Flipkart block bots, change their HTML and may return captcha pages. Direct `urls` work best. When a page fails, the agent logs it and falls back to search snippets, which are less reliable. Expect to fix selectors occasionally.
+- **History quality depends on consistent sources.** Prices from different stores or sources can mix, so early statistics are noisy. They become meaningful after a few weeks of runs.
+- **Check the retailers' terms of service.** This is a personal, low-volume tool (a few requests twice a day). Don't scale it up.
+- **Free tiers change.** Gemini model names and quotas change often, so set `GEMINI_MODELS` to whatever your AI Studio key lists. CallMeBot is an unofficial free service and may rate-limit or change.
+- It only recommends. It never logs in, adds to cart or buys anything.
+
+## Documentation
+
+| File | What it covers |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How it works: data flow, code map, database, price extraction, decision engine, Telegram interface, configuration |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Dev setup, testing approach, how to extend it, SQL queries, debugging checklist, gotchas |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Why it is built this way, project status, what is and is not verified |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Next steps in order: first real run, scraping hardening, cleanup, features, resume packaging |
