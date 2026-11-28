@@ -56,6 +56,7 @@ DEFAULT_MODELS = "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash"
 RETAILERS = (
     "amazon.in", "flipkart.com", "croma.com", "reliancedigital.in", "vijaysales.com",
     "tatacliq.com", "myntra.com", "ajio.com", "nykaa.com", "jiomart.com",
+    "blinkit.com", "zeptonow.com", "bigbasket.com", "swiggy.com",
 )
 PLAUSIBLE_LOW, PLAUSIBLE_HIGH = 0.25, 4.0   # accepted price range as a multiple of target price
 MAX_PAGE_FETCHES = 3                        # retailer pages fetched per product per run
