@@ -1,0 +1,94 @@
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import price_agent as pa  # noqa: E402
+
+
+def test_to_float_handles_currency_and_commas():
+    assert pa._to_float("₹22,990") == 22990.0
+    assert pa._to_float("Rs. 1,25,000.50") == 125000.5
+    assert pa._to_float("0") is None
+    assert pa._to_float("invalid") is None
+
+
+def test_jsonld_prefers_product_offer_price():
+    html = """
+    <html><head><title>Sony WH-1000XM5</title>
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Product",
+      "name": "Sony WH-1000XM5",
+      "shippingDetails": {"price": 99},
+      "offers": {"@type": "Offer", "price": "₹24,990"}
+    }
+    </script></head></html>
+    """
+    price, title = pa.extract_price_from_html(html)
+    assert price == 24990.0
+    assert title == "Sony WH-1000XM5"
+
+
+def test_name_matches_uses_word_boundaries():
+    assert pa.name_matches("iPhone 15", "Apple iPhone 15 (128 GB) - Black")
+    assert not pa.name_matches("iPhone 15", "Apple iPhone Charger ₹1500")
+
+
+def test_should_alert_requires_page_source():
+    assert pa.should_alert(20000, 22000, "BUY NOW", "page") is True
+    assert pa.should_alert(20000, 22000, "BUY NOW", "snippet") is False
+
+
+def test_sudden_drop_guard_blocks_single_source_and_allows_two_stores(tmp_path, monkeypatch):
+    conn = pa.connect(tmp_path / "t.db")
+    product = pa.Product("Sony WH-1000XM5", 22000)
+    sent = []
+    monkeypatch.setattr(pa, "notify", lambda msg: sent.append(msg) or True)
+
+    t0 = datetime(2026, 11, 28, 9, 0)
+    pa.process_product(
+        conn, product, use_llm=False, now=t0,
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+        fetch_fn=lambda u: (25000.0, "Sony WH-1000XM5"),
+    )
+
+    # Single-store >=40% drop (25000 -> 12000) must be suppressed
+    t1 = t0 + timedelta(days=1)
+    r1 = pa.process_product(
+        conn, product, use_llm=False, now=t1,
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+        fetch_fn=lambda u: (12000.0, "Sony WH-1000XM5"),
+    )
+    assert r1["alerted"] is False
+    assert sent == []
+
+    # Two distinct stores confirming the drop must alert
+    t2 = t1 + timedelta(days=1)
+    r2 = pa.process_product(
+        conn, product, use_llm=False, now=t2,
+        search_fn=lambda q, max_results=8: [
+            {"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""},
+            {"href": "https://www.flipkart.com/p/Y", "title": "Sony WH-1000XM5", "body": ""},
+        ],
+        fetch_fn=lambda u: (12000.0, "Sony WH-1000XM5"),
+    )
+    assert r2["alerted"] is True
+    assert len(sent) == 1
+
+
+def test_consecutive_failures_notifies_on_third_run(tmp_path, monkeypatch):
+    conn = pa.connect(tmp_path / "t.db")
+    product = pa.Product("Obscure Item", 5000)
+    notices = []
+    monkeypatch.setattr(pa, "notify", lambda msg: notices.append(msg) or True)
+
+    for i in range(3):
+        pa.process_product(
+            conn, product, use_llm=False, now=datetime(2026, 11, 28, 9 + i, 0),
+            search_fn=lambda q, max_results=8: [], fetch_fn=lambda u: (None, ""),
+        )
+    assert len(notices) == 1
+    assert "3 runs in a row" in notices[0]

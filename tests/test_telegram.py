@@ -189,3 +189,23 @@ def test_config_write_is_atomic_and_case_insensitive(tmp_path):
     assert pa.add_product(path, "sony wh-1000xm5", 21000) == "updated"
     assert not (tmp_path / "p.json.tmp").exists()
     assert json.loads(path.read_text())["products"][0]["target_price"] == 21000
+
+
+def test_url_and_history_commands(env):
+    say, replies, config, _ = env
+    say("Sony WH-1000XM5 under 25000")
+    replies.clear()
+
+    say("/url 1 https://www.amazon.in/dp/B09XS7JWHH")
+    assert "Added link for Sony WH-1000XM5" in replies[-1]
+    assert json.loads(config.read_text())["products"][0]["urls"] == ["https://www.amazon.in/dp/B09XS7JWHH"]
+
+    say("/url 1 not-a-url")
+    assert "Use: /url" in replies[-1]
+
+    say("/history 1")
+    assert "Sony WH-1000XM5 (last 1):" in replies[-1]
+    assert "₹23,990" in replies[-1]
+
+    say("/history 9")
+    assert "no item number 9" in replies[-1].lower()

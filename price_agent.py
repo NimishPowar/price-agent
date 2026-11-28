@@ -59,6 +59,10 @@ RETAILERS = (
 )
 PLAUSIBLE_LOW, PLAUSIBLE_HIGH = 0.25, 4.0   # accepted price range as a multiple of target price
 MAX_PAGE_FETCHES = 3                        # retailer pages fetched per product per run
+DEBUG_DIR = BASE_DIR / "debug"
+MAX_DEBUG_FILES = 10
+SUDDEN_DROP_RATIO = 0.6                     # >=40% drop vs last best price requires 2-store confirmation
+FAILURE_NOTIFY_STREAK = 3
 ALERT_COOLDOWN_HOURS = 24
 HISTORY_DAYS = 180
 REQUEST_HEADERS = {
@@ -221,7 +225,8 @@ PRICE_RE = re.compile(
 
 def _to_float(value) -> float | None:
     try:
-        number = float(str(value).replace(",", "").strip())
+        cleaned = re.sub(r"[₹,\s]|rs\.?|inr", "", str(value), flags=re.IGNORECASE)
+        number = float(cleaned)
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
@@ -241,22 +246,35 @@ def extract_prices(text: str) -> list[float]:
 
 
 def _price_from_jsonld(node) -> float | None:
+    """Extract price from JSON-LD, preferring Product/Offer nodes over arbitrary nested dicts."""
     if isinstance(node, list):
         for item in node:
             found = _price_from_jsonld(item)
             if found:
                 return found
-    elif isinstance(node, dict):
+        return None
+    if not isinstance(node, dict):
+        return None
+
+    node_type = str(node.get("@type", "")).lower()
+    if any(t in node_type for t in ("product", "offer")) or not node_type:
         for key in ("price", "lowPrice"):
             if key in node:
                 found = _to_float(node[key])
                 if found:
                     return found
-        for value in node.values():
-            if isinstance(value, (dict, list)):
-                found = _price_from_jsonld(value)
-                if found:
-                    return found
+        if "offers" in node:
+            found = _price_from_jsonld(node["offers"])
+            if found:
+                return found
+
+    for key, value in node.items():
+        if key == "offers":
+            continue
+        if isinstance(value, (dict, list)):
+            found = _price_from_jsonld(value)
+            if found:
+                return found
     return None
 
 
@@ -295,6 +313,21 @@ def extract_price_from_html(html: str) -> tuple[float | None, str]:
     return None, title
 
 
+def _save_debug_html(url: str, html: str, reason: str) -> None:
+    """Save failed HTML (bounded to MAX_DEBUG_FILES) so parser fixes are fast."""
+    try:
+        DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        host = re.sub(r"[^a-z0-9._-]+", "_", store_name(url) or "page")
+        path = DEBUG_DIR / f"{stamp}_{host}_{reason}.html"
+        path.write_text(html[:200_000], encoding="utf-8", errors="replace")
+        files = sorted(DEBUG_DIR.glob("*.html"), key=lambda p: p.stat().st_mtime)
+        for old in files[:-MAX_DEBUG_FILES]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def fetch_page_price(url: str) -> tuple[float | None, str]:
     try:
         resp = requests.get(url, headers=REQUEST_HEADERS, timeout=15)
@@ -307,8 +340,13 @@ def fetch_page_price(url: str) -> tuple[float | None, str]:
     head = resp.text[:6000].lower()
     if "captcha" in head or "robot check" in head or "automated access" in head:
         log.warning("bot-check page for %s", url)
+        _save_debug_html(url, resp.text, "botcheck")
         return None, ""
-    return extract_price_from_html(resp.text)
+    price, title = extract_price_from_html(resp.text)
+    if price is None:
+        log.warning("no price selector matched for %s", url)
+        _save_debug_html(url, resp.text, "noprice")
+    return price, title
 
 
 def store_name(url: str) -> str:
@@ -332,7 +370,7 @@ def name_matches(product_name: str, text: str, threshold: float = 0.6) -> bool:
     if not tokens:
         return True
     haystack = re.sub(r"[^a-z0-9]+", " ", (text or "").lower())
-    hits = sum(1 for t in tokens if t in haystack)
+    hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", haystack))
     return hits / len(tokens) >= threshold
 
 
@@ -487,6 +525,28 @@ def last_alert_price(conn, product: str, hours: int = ALERT_COOLDOWN_HOURS, now:
         (product, since),
     ).fetchone()
     return row["current_price"] if row else None
+
+
+def last_best_price(conn, product: str) -> float | None:
+    row = conn.execute(
+        "SELECT price FROM prices WHERE product=? AND is_best=1 ORDER BY run_ts DESC, id DESC LIMIT 1",
+        (product,),
+    ).fetchone()
+    return row["price"] if row else None
+
+
+def consecutive_failures(conn, product: str, limit: int = 10) -> int:
+    rows = conn.execute(
+        "SELECT engine FROM verdicts WHERE product=? ORDER BY id DESC LIMIT ?",
+        (product, limit),
+    ).fetchall()
+    streak = 0
+    for r in rows:
+        if r["engine"] == "none":
+            streak += 1
+        else:
+            break
+    return streak
 
 
 # --------------------------------------------------------------------------- stats + decision
@@ -656,8 +716,16 @@ def format_alert(product: Product, best: Observation, stats: dict, verdict: dict
     return "\n".join(lines)
 
 
-def should_alert(price: float, target: float, verdict: str) -> bool:
+def should_alert(price: float, target: float, verdict: str, source: str = "page") -> bool:
+    """Only page-verified prices may trigger a BUY NOW / target alert."""
+    if source != "page":
+        return False
     return price <= target or verdict == "BUY NOW"
+
+
+def is_sudden_drop(last_price: float | None, current_price: float) -> bool:
+    """True when price drops >=40% from the last recorded best price."""
+    return last_price is not None and current_price <= last_price * SUDDEN_DROP_RATIO
 
 
 def cooldown_allows(last_price: float | None, price: float) -> bool:
@@ -674,6 +742,8 @@ HELP_TEXT = (
     "• Several products: send one per line\n\n"
     "/list - what I'm tracking\n"
     "/target 2 20000 - change the target of item 2\n"
+    "/url 2 https://... - attach a direct product link\n"
+    "/history 2 - recent prices and recorded low\n"
     "/remove 2 - stop tracking item 2\n"
     "/check - check all prices now"
 )
@@ -733,6 +803,10 @@ def parse_command(text: str) -> dict:
         return {"cmd": "remove", "arg": rest}
     if word == "/target":
         return {"cmd": "target", "arg": rest}
+    if word == "/url":
+        return {"cmd": "url", "arg": rest}
+    if word == "/history":
+        return {"cmd": "history", "arg": rest}
     items = []
     for line in s.splitlines():
         line = TRACK_PREFIX.sub("", line, count=1).strip()
@@ -770,6 +844,34 @@ def find_in_config(path: Path, ident: str) -> tuple[str | None, str | None]:
     if not matches:
         return None, f"I'm not tracking anything matching '{ident}'."
     return None, "That matches several items: " + ", ".join(matches)
+
+
+def add_url_to_product(path: Path, name: str, url: str) -> bool:
+    """Attach a direct product URL to an existing tracked product."""
+    data = _read_config(path)
+    for item in data.get("products", []):
+        if item["name"].strip().lower() == name.strip().lower():
+            item["urls"] = list(dict.fromkeys([*item.get("urls", []), url]))
+            _write_config(path, data)
+            return True
+    return False
+
+
+def product_history_text(conn, name: str, limit: int = 8) -> str:
+    rows = conn.execute(
+        "SELECT run_ts, store, price, source FROM prices WHERE product=? AND is_best=1 ORDER BY run_ts DESC, id DESC LIMIT ?",
+        (name, limit),
+    ).fetchall()
+    if not rows:
+        return f"No price history yet for {name}."
+    prices = [r["price"] for r in rows]
+    lines = [
+        f"{name} (last {len(rows)}):",
+        f"Low: ₹{min(prices):,.0f} | Median: ₹{statistics.median(prices):,.0f}",
+    ]
+    for r in rows:
+        lines.append(f"• {r['run_ts'][:10]}: ₹{r['price']:,.0f} ({r['store']}, {r['source']})")
+    return "\n".join(lines)
 
 
 def product_list_text(conn, path: Path) -> str:
@@ -855,6 +957,20 @@ def handle_text(conn, config_path: Path, text: str, reply, *, search_fn=ddg_text
         else:
             add_product(config_path, name, price)
             reply(f"Target for {name} is now ₹{price:,.0f}.")
+    elif kind == "url":
+        parts = cmd["arg"].rsplit(None, 1)
+        if len(parts) != 2 or not parts[1].startswith(("http://", "https://")):
+            reply("Use: /url 2 https://www.amazon.in/dp/... (item number or name, then the link).")
+            return
+        name, error = find_in_config(config_path, parts[0])
+        if error:
+            reply(error)
+        else:
+            add_url_to_product(config_path, name, parts[1])
+            reply(f"Added link for {name}.")
+    elif kind == "history":
+        name, error = find_in_config(config_path, cmd["arg"])
+        reply(error if error else product_history_text(conn, name))
     elif kind == "check":
         products = load_products(config_path) if config_path.exists() else []
         if not products:
@@ -1004,8 +1120,13 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
         verdict = {"verdict": "WAIT", "confidence": 0, "reason": "No price could be retrieved this run.",
                    "next_sale": "unknown"}
         save_verdict(conn, run_ts, product, None, None, verdict, "none", False)
+        streak = consecutive_failures(conn, product.name)
+        if streak >= FAILURE_NOTIFY_STREAK and streak % FAILURE_NOTIFY_STREAK == 0 and not dry_run:
+            notify(f"Price Agent: '{product.name}' failed to get a usable price {streak} runs in a row. "
+                   "Send /url <item> <link> in Telegram to add a direct link.")
         return {"product": product.name, "price": None, "verdict": "WAIT", "alerted": False}
 
+    prev_price = last_best_price(conn, product.name)       # read BEFORE saving this run
     history = history_prices(conn, product.name, now=now)  # read BEFORE saving this run
     stats = compute_stats(best.price, history)
     save_observations(conn, run_ts, product.name, observations, best)
@@ -1019,14 +1140,20 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
         verdict, engine = rule_based_verdict(best.price, product.target_price, stats), "rules"
 
     alerted = False
-    if should_alert(best.price, product.target_price, verdict["verdict"]):
-        if cooldown_allows(last_alert_price(conn, product.name, now=now), best.price):
-            if dry_run:
-                log.info("[dry-run] would send:\n%s", format_alert(product, best, stats, verdict))
-            else:
-                alerted = notify(format_alert(product, best, stats, verdict))
+    confirmed_stores = len({o.store for o in observations if o.source == "page" and o.price <= best.price * 1.15})
+    if not should_alert(best.price, product.target_price, verdict["verdict"], best.source):
+        if best.source != "page" and should_alert(best.price, product.target_price, verdict["verdict"], "page"):
+            log.info("Alert suppressed for %s: snippet-only price ₹%s", product.name, f"{best.price:,.0f}")
+    elif is_sudden_drop(prev_price, best.price) and confirmed_stores < 2:
+        log.warning("Sudden drop suppressed for %s: ₹%s -> ₹%s (single unverified source)",
+                    product.name, f"{prev_price:,.0f}", f"{best.price:,.0f}")
+    elif cooldown_allows(last_alert_price(conn, product.name, now=now), best.price):
+        if dry_run:
+            log.info("[dry-run] would send:\n%s", format_alert(product, best, stats, verdict))
         else:
-            log.info("Alert suppressed by cooldown for %s", product.name)
+            alerted = notify(format_alert(product, best, stats, verdict))
+    else:
+        log.info("Alert suppressed by cooldown for %s", product.name)
 
     save_verdict(conn, run_ts, product, best.price, best.store, verdict, engine, alerted)
     log.info("%s -> %s @ ₹%s (%s, %s) | %s", product.name, verdict["verdict"], f"{best.price:,.0f}",
@@ -1049,7 +1176,7 @@ def show_history(conn, name: str) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Price-tracking Buy-vs-Wait agent")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
-    parser.add_argument("--dry-run", action="store_true", help="do not send WhatsApp messages")
+    parser.add_argument("--dry-run", action="store_true", help="do not send alerts")
     parser.add_argument("--no-llm", action="store_true", help="skip Gemini, use rule-based verdict")
     parser.add_argument("--history", metavar="PRODUCT", help="print recent best prices for a product and exit")
     parser.add_argument("--test-whatsapp", action="store_true", help="send a test WhatsApp message and exit")
