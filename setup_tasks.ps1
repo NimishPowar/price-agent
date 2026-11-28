@@ -19,12 +19,12 @@ foreach ($job in @(@{Name="PriceAgent-Morning"; At="09:00"}, @{Name="PriceAgent-
         -Settings $settings -Description "Price tracking agent" -Force | Out-Null
     Write-Host "Registered $($job.Name) at $($job.At)"
 }
-# Telegram inbox: a few-second run every 10 minutes, no always-on process.
+# Telegram inbox: a few-second run every 1 minute, no always-on process.
 $inboxAction  = New-ScheduledTaskAction -Execute $py -Argument "`"$dir\price_agent.py`" --inbox" -WorkingDirectory $dir
-$inboxTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 10) `
+$inboxTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) `
                 -RepetitionDuration (New-TimeSpan -Days 3650)
 Register-ScheduledTask -TaskName "PriceAgent-Inbox" -Action $inboxAction -Trigger $inboxTrigger `
     -Settings $settings -Description "Price agent: read Telegram messages" -Force | Out-Null
-Write-Host "Registered PriceAgent-Inbox (every 10 minutes)"
+Write-Host "Registered PriceAgent-Inbox (every 1 minute)"
 
 Write-Host "Test now with: Start-ScheduledTask -TaskName PriceAgent-Morning ; then check price_agent.log"
