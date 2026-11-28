@@ -209,3 +209,19 @@ def test_url_and_history_commands(env):
 
     say("/history 9")
     assert "no item number 9" in replies[-1].lower()
+
+
+def test_pasting_link_directly_tracks_product_and_url(env):
+    say, replies, config, _ = env
+    say("https://www.amazon.in/dp/B09XS7JWHH")
+    data = json.loads(config.read_text())["products"]
+    assert len(data) == 1
+    assert data[0]["name"] == "Sony WH-1000XM5 Headphones"
+    assert data[0]["urls"] == ["https://www.amazon.in/dp/B09XS7JWHH"]
+    assert data[0]["target_price"] == 21600
+
+    say("Boat Airdopes 141 https://www.flipkart.com/p/12345 under 1500")
+    data = json.loads(config.read_text())["products"]
+    assert data[1]["name"] == "Boat Airdopes 141"
+    assert data[1]["target_price"] == 1500
+    assert data[1]["urls"] == ["https://www.flipkart.com/p/12345"]

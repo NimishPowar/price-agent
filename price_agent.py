@@ -812,9 +812,14 @@ def parse_command(text: str) -> dict:
         line = TRACK_PREFIX.sub("", line, count=1).strip()
         if not line:
             continue
-        name, price = split_name_and_price(line)
-        if len(name) >= 3:
-            items.append({"name": name, "target": price})
+        urls = re.findall(r"https?://\S+", line)
+        cleaned = re.sub(r"https?://\S+", "", line).strip()
+        name, price = split_name_and_price(cleaned)
+        if len(name) >= 3 or urls:
+            entry = {"name": name, "target": price}
+            if urls:
+                entry["urls"] = urls
+            items.append(entry)
     return {"cmd": "track", "items": items}
 
 
@@ -904,11 +909,21 @@ def run_all(conn, products: list[Product], *, dry_run=False, use_llm=True, pause
     return results
 
 
+def _clean_page_title(title: str, fallback: str) -> str:
+    cleaned = re.sub(r"\s*[-|:]\s*(Amazon\.in|Flipkart\.com|Buy Online.*|Price in India.*)$", "", title or "",
+                     flags=re.IGNORECASE).strip()
+    return (cleaned[:60].strip() if len(cleaned) >= 3 else fallback)
+
+
 def _track_one(conn, path, item, reply, kw) -> None:
-    name, target = item["name"], item["target"]
+    name, target, urls = item["name"], item["target"], item.get("urls", ())
+    if not name and urls:
+        _, page_title = kw["fetch_fn"](urls[0])
+        name = _clean_page_title(page_title, store_name(urls[0]) or "Tracked product")
     if target is None:
         reply(f"Looking up the market price for {name}...")
-        probe = collect_observations(Product(name, 0, f"{name} price India buy"), kw["search_fn"], kw["fetch_fn"])
+        probe = collect_observations(Product(name, 0, f"{name} price India buy", tuple(urls)),
+                                     kw["search_fn"], kw["fetch_fn"])
         market = estimate_market_price(probe)
         if market is None:
             reply(f"I couldn't find prices for '{name}'. Send it with a target, e.g. '{name} under 20000'.")
@@ -916,7 +931,7 @@ def _track_one(conn, path, item, reply, kw) -> None:
         target = float(round(market * 0.9 / 100) * 100)
         reply(f"Market price is about ₹{market:,.0f}, so I set your target 10% lower at ₹{target:,.0f}. "
               "Change it any time with /target.")
-    result = add_product(path, name, target)
+    result = add_product(path, name, target, urls)
     reply(f"{result.capitalize()}: {name} (target ₹{target:,.0f}). Checking now...")
     product = next((p for p in load_products(path) if p.name.lower() == name.lower()), None)
     if product is None:
@@ -1014,6 +1029,20 @@ def tg_call(method: str, params: dict | None = None, timeout: int = 30):
     return data.get("result")
 
 
+def sync_telegram_commands() -> bool:
+    """Register bot commands in Telegram's '/' menu."""
+    commands = [
+        {"command": "list", "description": "Show tracked products"},
+        {"command": "check", "description": "Check all prices now"},
+        {"command": "target", "description": "Change target price (/target 2 20000)"},
+        {"command": "url", "description": "Attach a product link (/url 2 https://...)"},
+        {"command": "history", "description": "Recent prices and low (/history 2)"},
+        {"command": "remove", "description": "Stop tracking (/remove 2)"},
+        {"command": "help", "description": "Show usage examples"},
+    ]
+    return tg_call("setMyCommands", {"commands": commands}) is not None
+
+
 def tg_send(text: str, chat_id: str | None = None) -> bool:
     chat = chat_id or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not chat or not os.environ.get("TELEGRAM_BOT_TOKEN"):
@@ -1079,6 +1108,7 @@ def telegram_setup() -> int:
     if not os.environ.get("TELEGRAM_BOT_TOKEN"):
         print("Set TELEGRAM_BOT_TOKEN in .env first (create a bot with @BotFather).")
         return 1
+    sync_telegram_commands()
     updates = tg_call("getUpdates", {}) or []
     chats = {}
     for update in updates:
@@ -1095,6 +1125,7 @@ def telegram_setup() -> int:
 
 
 def listen_forever(conn, config_path: Path, **kw) -> None:
+    sync_telegram_commands()
     log.info("Listening for Telegram messages (Ctrl+C to stop)")
     while True:
         try:
