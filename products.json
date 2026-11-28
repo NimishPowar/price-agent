@@ -1,3 +1,19 @@
 {
-  "products": []
+  "products": [
+    {
+      "name": "Sony WH-1000XM5",
+      "target_price": 22000.0,
+      "urls": []
+    },
+    {
+      "name": "Samsung S25 ultra",
+      "target_price": 99000.0,
+      "urls": []
+    },
+    {
+      "name": "Iphone 18 pro",
+      "target_price": 110000.0,
+      "urls": []
+    }
+  ]
 }
