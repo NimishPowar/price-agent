@@ -589,7 +589,9 @@ def build_prompt(product: Product, best: Observation, stats: dict, past: list, e
     else:
         stat_text = "no price history yet (first run)"
     past_text = "\n".join(
-        f"- {r['run_ts'][:10]}: {r['verdict']} at ₹{r['current_price']:,.0f}" for r in past
+        f"- {r['run_ts'][:10]}: {r['verdict']} at "
+        + (f"₹{r['current_price']:,.0f}" if r["current_price"] is not None else "no price")
+        for r in past
     ) or "none"
     return f"""You are a careful Indian-market shopping advisor. Decide BUY NOW or WAIT.
 Use ONLY the evidence below. Do not invent sale dates or prices. If evidence is thin, say so and lean WAIT.

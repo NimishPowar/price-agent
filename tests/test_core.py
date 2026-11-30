@@ -98,3 +98,11 @@ def test_clean_page_title_strips_retailer_suffix_and_truncates_on_word():
     raw = "Ant Esports Universe Keyboard & Gaming Mouse Pad (Black) Price - Buy Online at Best Price in India"
     cleaned = pa._clean_page_title(raw, "blinkit.com")
     assert cleaned == "Ant Esports Universe Keyboard & Gaming Mouse Pad (Black)"
+
+
+def test_build_prompt_handles_none_current_price_in_past_verdicts():
+    product = pa.Product("Samsung A56 5G", 38000)
+    best = pa.Observation("amazon.in", 34999.0, "https://amazon.in/dp/X", "page")
+    past = [{"run_ts": "2026-11-29T11:29:34", "verdict": "WAIT", "current_price": None}]
+    prompt = pa.build_prompt(product, best, {"n": 0}, past, "none", datetime(2026, 11, 30, 8, 35))
+    assert "WAIT at no price" in prompt
