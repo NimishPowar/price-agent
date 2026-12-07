@@ -70,8 +70,19 @@ def save_observations(conn, run_ts: str, product: str, observations: list, best,
 def history_prices(conn, product: str, days: int = HISTORY_DAYS, now: datetime | None = None) -> list[float]:
     since = ((now or datetime.now()) - timedelta(days=days)).isoformat(timespec="seconds")
     rows = conn.execute(
-        "SELECT price FROM prices WHERE product=? AND is_best=1 AND suspect=0 AND run_ts>=? ORDER BY run_ts",
+        "SELECT price FROM prices WHERE product=? AND is_best=1 AND suspect=0 AND run_ts>=? ORDER BY run_ts, id",
         (product, since),
+    ).fetchall()
+    return [r["price"] for r in rows]
+
+
+def store_history_prices(conn, product: str, store: str, days: int = HISTORY_DAYS,
+                         now: datetime | None = None) -> list[float]:
+    """Chronological non-suspect prices for a single store."""
+    since = ((now or datetime.now()) - timedelta(days=days)).isoformat(timespec="seconds")
+    rows = conn.execute(
+        "SELECT price FROM prices WHERE product=? AND store=? AND suspect=0 AND run_ts>=? ORDER BY run_ts, id",
+        (product, store, since),
     ).fetchall()
     return [r["price"] for r in rows]
 
@@ -119,15 +130,25 @@ def last_best_price(conn, product: str) -> float | None:
     return row["price"] if row else None
 
 
-def last_suspect_price(conn, product: str) -> float | None:
-    """Return the most recent best price only if that latest reading was marked suspect."""
+def last_suspect_row(conn, product: str) -> dict | None:
+    """Return the latest best-price row dict only if it is currently marked suspect=1."""
     row = conn.execute(
-        "SELECT price, suspect FROM prices WHERE product=? AND is_best=1 ORDER BY run_ts DESC, id DESC LIMIT 1",
+        "SELECT id, price, store, source, suspect FROM prices WHERE product=? AND is_best=1 ORDER BY run_ts DESC, id DESC LIMIT 1",
         (product,),
     ).fetchone()
     if row and row["suspect"]:
-        return row["price"]
+        return dict(row)
     return None
+
+
+def confirm_latest_suspect(conn, product: str) -> float | None:
+    """Clear suspect=1 on the latest best-price row for `product`, returning its price or None."""
+    row = last_suspect_row(conn, product)
+    if not row:
+        return None
+    conn.execute("UPDATE prices SET suspect=0 WHERE id=?", (row["id"],))
+    conn.commit()
+    return float(row["price"])
 
 
 def consecutive_failures(conn, product: str, limit: int = 10) -> int:

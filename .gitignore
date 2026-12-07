@@ -6,7 +6,7 @@
 venv/
 
 # Runtime & generated files
-price_tracker.db
+*.db
 price_agent.log*
 products.json.tmp
 debug/

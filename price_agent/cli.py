@@ -11,6 +11,7 @@ from .collectors import collect_observations, ddg_text, fetch_page_price, get_ev
 from .config import (
     CONFIG_PATH,
     FAILURE_NOTIFY_STREAK,
+    SUDDEN_DROP_RATIO,
     Product,
     _read_config,
     add_product,
@@ -36,12 +37,13 @@ from .storage import (
     consecutive_failures,
     history_prices,
     last_alert_price,
-    last_suspect_price,
+    last_suspect_row,
     meta_get,
     meta_set,
     recent_verdicts,
     save_observations,
     save_verdict,
+    store_history_prices,
 )
 from .telegram_bot import digest_text, listen_forever, poll_inbox, telegram_setup
 
@@ -78,16 +80,43 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
                    "Send /url <item> <link> in Telegram to add a direct link.")
         return {"product": product.name, "price": None, "verdict": "WAIT", "alerted": False}
 
-    prev_suspect = last_suspect_price(conn, product.name)
+    prev_suspect = last_suspect_row(conn, product.name)
     history = history_prices(conn, product.name, now=now)
+    store_hist = store_history_prices(conn, product.name, best.store, now=now)
     other_store_prices = [o.price for o in observations if o.source == "page" and o.store != best.store]
-    anomaly = detect_anomaly(best.price, history, other_store_prices)
-    confirmed_stores = len({o.store for o in observations if o.source == "page" and o.price <= best.price * 1.15})
-    confirmed_next = prev_suspect is not None and abs(best.price - prev_suspect) / prev_suspect <= 0.15
-    is_unverified = anomaly["flag"] and confirmed_stores < 2 and not confirmed_next
+    anomaly = detect_anomaly(best.price, store_hist, other_store_prices)
+
+    suspect = False
+    is_unverified = False
+    if anomaly["flag"]:
+        if anomaly["direction"] == "up":
+            suspect = True
+            log.info("Upward anomaly for %s: ₹%s (%s) marked suspect silently",
+                     product.name, f"{best.price:,.0f}", anomaly["reason"])
+        else:
+            drop_ge_40 = bool(store_hist and best.price <= store_hist[-1] * SUDDEN_DROP_RATIO) or (
+                "<60% of other stores" in anomaly["reason"]
+            )
+            confirmed_by_store = any(
+                o.source == "page" and o.store != best.store and best.price > 0
+                and abs(o.price - best.price) / best.price <= 0.10
+                for o in observations
+            )
+            confirmed_by_next = (
+                not drop_ge_40
+                and prev_suspect is not None
+                and best.source == "page"
+                and prev_suspect["source"] == "page"
+                and prev_suspect["store"] == best.store
+                and prev_suspect["price"] > 0
+                and abs(best.price - prev_suspect["price"]) / prev_suspect["price"] <= 0.03
+            )
+            if not (confirmed_by_store or confirmed_by_next):
+                suspect = True
+                is_unverified = True
 
     stats = compute_stats(best.price, history)
-    save_observations(conn, run_ts, product.name, observations, best, suspect=is_unverified)
+    save_observations(conn, run_ts, product.name, observations, best, suspect=suspect)
 
     rules = rule_based_verdict(best.price, product.target_price, stats)
     if is_unverified:
@@ -96,7 +125,7 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
                    "next_sale": "unknown"}
         if not dry_run and _unverified_cooldown_allows(conn, product.name, now):
             notify(f"Price Agent: unverified price ₹{best.price:,.0f} for {product.name} "
-                   f"({anomaly['reason']}). Rechecking next run.")
+                   f"({anomaly['reason']}). Rechecking next run, or send /ok to confirm.")
         save_verdict(conn, run_ts, product, best.price, best.store, verdict, "anomaly", False,
                      rules_verdict=rules["verdict"])
         return {"product": product.name, "price": best.price, "verdict": "WAIT", "alerted": False}

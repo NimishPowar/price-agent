@@ -24,7 +24,7 @@ from .config import (
     set_product_paused,
 )
 from .notify import sync_telegram_commands, tg_call, tg_get_updates, tg_send, tg_send_photo
-from .storage import history_prices, history_rows, meta_get, meta_set, store_health_stats
+from .storage import confirm_latest_suspect, history_prices, history_rows, meta_get, meta_set, store_health_stats
 
 HELP_TEXT = (
     "Tell me what to track:\n"
@@ -38,6 +38,7 @@ HELP_TEXT = (
     "/history 2 - recent prices and recorded low\n"
     "/chart 2 - price history chart\n"
     "/digest - weekly summary & store health\n"
+    "/ok 2 - confirm an unverified price\n"
     "/pause 2 | /resume 2 - pause or resume tracking\n"
     "/remove 2 - stop tracking item 2\n"
     "/check - check all prices now"
@@ -106,6 +107,8 @@ def parse_command(text: str) -> dict:
         return {"cmd": "pause", "arg": rest}
     if word == "/resume":
         return {"cmd": "resume", "arg": rest}
+    if word == "/ok":
+        return {"cmd": "ok", "arg": rest}
 
     items = []
     for line in s.splitlines():
@@ -254,6 +257,14 @@ def handle_text(conn, config_path: Path, text: str, reply, *, search_fn=ddg_text
             paused = kind == "pause"
             set_product_paused(config_path, name, paused)
             reply(f"{'Paused' if paused else 'Resumed'} tracking {name}.")
+    elif kind == "ok":
+        name, error = find_in_config(config_path, cmd["arg"])
+        if error:
+            reply(error)
+        else:
+            confirmed = confirm_latest_suspect(conn, name)
+            reply(f"Confirmed ₹{confirmed:,.0f} for {name}." if confirmed is not None
+                  else f"No unverified price pending for {name}.")
     elif kind == "target":
         ident, price = split_name_and_price(cmd["arg"], strict=False)
         if price is None:

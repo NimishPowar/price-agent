@@ -36,6 +36,7 @@ def sync_telegram_commands() -> bool:
         {"command": "history", "description": "Recent prices and low (/history 2)"},
         {"command": "chart", "description": "Price history chart (/chart 2)"},
         {"command": "digest", "description": "Weekly summary & store health"},
+        {"command": "ok", "description": "Confirm an unverified price (/ok 2)"},
         {"command": "pause", "description": "Pause tracking (/pause 2)"},
         {"command": "resume", "description": "Resume tracking (/resume 2)"},
         {"command": "remove", "description": "Stop tracking (/remove 2)"},

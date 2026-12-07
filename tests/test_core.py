@@ -184,26 +184,79 @@ def test_shadow_logging_upgrades_old_db_and_records_rules_verdict(tmp_path, monk
 
 
 def test_detect_anomaly_mad_flat_short_and_cross_store():
-    # Normal history with small variance
     hist = [25000, 24900, 25100, 25000, 24800]
     assert pa.detect_anomaly(24950, hist)["flag"] is False
-    assert pa.detect_anomaly(2500, hist)["flag"] is True          # price / 10
-    assert pa.detect_anomaly(25000 * 1.3, hist)["flag"] is True   # +30% spike
 
-    # Flat history (MAD == 0): >25% flagged, <=25% allowed
+    # /10 (downward)
+    res_div10 = pa.detect_anomaly(2500, hist)
+    assert res_div10["flag"] is True and res_div10["direction"] == "down"
+
+    # x1.3 (upward)
+    res_mul = pa.detect_anomaly(25000 * 1.3, hist)
+    assert res_mul["flag"] is True and res_mul["direction"] == "up"
+
+    # 0 (downward)
+    res_zero = pa.detect_anomaly(0.0, hist)
+    assert res_zero["flag"] is True and res_zero["direction"] == "down"
+
+    # MAD == 0 (flat history): >25% flagged, <=25% allowed
     flat = [25000, 25000, 25000, 25000, 25000]
-    assert pa.detect_anomaly(20000, flat)["flag"] is False        # 20% drop on flat history
-    assert pa.detect_anomaly(18000, flat)["flag"] is True         # 28% drop on flat history
+    assert pa.detect_anomaly(20000, flat)["flag"] is False
+    assert pa.detect_anomaly(18000, flat)["flag"] is True
 
     # Short history (<5 points): 40% drop rule + cross-store
     assert pa.detect_anomaly(14000, [25000, 24800])["flag"] is True
     assert pa.detect_anomaly(21000, [25000, 24800], [24000, 25000])["flag"] is False
-    assert pa.detect_anomaly(12000, [], [24000, 25000])["flag"] is True
+    res_cross = pa.detect_anomaly(12000, [], [24000, 25000])
+    assert res_cross["flag"] is True and res_cross["direction"] == "down"
 
 
-def test_unverified_drop_confirmed_by_next_reading_and_separate_cooldown(tmp_path, monkeypatch):
+def test_per_store_history_switch_not_flagged_and_upward_anomaly_silent(tmp_path, monkeypatch):
     conn = pa.connect(tmp_path / "t.db")
-    product = pa.Product("Sony WH-1000XM5", 22000)
+    product = pa.Product("Samsung S25 ultra", 99000)
+    sent = []
+    monkeypatch.setattr("price_agent.cli.notify", lambda msg: sent.append(msg) or True)
+
+    # Flipkart stable at 88,075, Amazon stable at 104,999
+    for day in range(5):
+        t = datetime(2026, 12, 1 + day, 9, 0)
+        pa.process_product(
+            conn, product, use_llm=False, now=t,
+            search_fn=lambda q, max_results=8: [
+                {"href": "https://www.flipkart.com/p/Y", "title": "Samsung S25 ultra", "body": ""},
+                {"href": "https://www.amazon.in/dp/X", "title": "Samsung S25 ultra", "body": ""},
+            ],
+            fetch_fn=lambda u: (88075.0 if "flipkart" in u else 104999.0, "Samsung S25 ultra"),
+        )
+    sent.clear()
+
+    # Best store switches to Amazon 104,999 -> Amazon's own history is stable, so NOT flagged
+    r_switch = pa.process_product(
+        conn, product, use_llm=False, now=datetime(2026, 12, 6, 9, 0),
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Samsung S25 ultra", "body": ""}],
+        fetch_fn=lambda u: (104999.0, "Samsung S25 ultra"),
+    )
+    assert r_switch["price"] == 104999.0
+    assert sent == []
+    row = conn.execute("SELECT suspect, engine FROM verdicts JOIN prices USING(run_ts, product) ORDER BY verdicts.id DESC LIMIT 1").fetchone()
+    assert row["suspect"] == 0 and row["engine"] == "rules"
+
+    # Upward spike (104999 * 1.3 = 136498) -> marked suspect=1 silently, NO notice
+    r_up = pa.process_product(
+        conn, product, use_llm=False, now=datetime(2026, 12, 7, 9, 0),
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Samsung S25 ultra", "body": ""}],
+        fetch_fn=lambda u: (136498.0, "Samsung S25 ultra"),
+    )
+    assert sent == []
+    suspect_flag = conn.execute("SELECT suspect FROM prices WHERE product=? AND is_best=1 ORDER BY id DESC LIMIT 1", (product.name,)).fetchone()["suspect"]
+    assert suspect_flag == 1
+
+
+def test_persistent_ge40_drop_stays_suspect_and_clears_via_ok(tmp_path, monkeypatch):
+    conn = pa.connect(tmp_path / "t.db")
+    cfg = tmp_path / "products.json"
+    pa.add_product(cfg, "Sony WH-1000XM5", 22000)
+    product = pa.load_products(cfg)[0]
     sent = []
     monkeypatch.setattr("price_agent.cli.notify", lambda msg: sent.append(msg) or True)
 
@@ -211,26 +264,55 @@ def test_unverified_drop_confirmed_by_next_reading_and_separate_cooldown(tmp_pat
     pa.process_product(
         conn, product, use_llm=False, now=t0,
         search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
-        fetch_fn=lambda u: (25000.0, "Sony WH-1000XM5"),
+        fetch_fn=lambda u: (24990.0, "Sony WH-1000XM5"),
     )
 
-    # First single-store 40%+ drop -> unverified, WAIT, sends unverified notice, excluded from stats
-    t1 = t0 + timedelta(hours=10)
+    # Persistent wrong reading 12,000 twice (>40% drop) -> stays suspect=1 both times!
+    for hours in (10, 36):
+        r = pa.process_product(
+            conn, product, use_llm=False, now=t0 + timedelta(hours=hours),
+            search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+            fetch_fn=lambda u: (12000.0, "Sony WH-1000XM5"),
+        )
+        assert r["verdict"] == "WAIT" and r["alerted"] is False
+        assert conn.execute("SELECT suspect FROM prices WHERE is_best=1 ORDER BY id DESC LIMIT 1").fetchone()["suspect"] == 1
+
+    # /ok 1 in Telegram clears suspect=1
+    replies = []
+    pa.handle_text(conn, cfg, "/ok 1", replies.append, use_llm=False, dry_run=True, pause=0)
+    assert "Confirmed ₹12,000" in replies[-1]
+    assert conn.execute("SELECT suspect FROM prices WHERE is_best=1 ORDER BY id DESC LIMIT 1").fetchone()["suspect"] == 0
+
+
+def test_30_pct_drop_clears_on_stable_repeat_and_cooldown_not_blocking_buy(tmp_path, monkeypatch):
+    conn = pa.connect(tmp_path / "t.db")
+    product = pa.Product("Sony WH-1000XM5", 22000)
+    sent = []
+    monkeypatch.setattr("price_agent.cli.notify", lambda msg: sent.append(msg) or True)
+
+    # 5 stable readings at 25000
+    for day in range(5):
+        pa.process_product(
+            conn, product, use_llm=False, now=datetime(2026, 12, 1 + day, 9, 0),
+            search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+            fetch_fn=lambda u: (25000.0, "Sony WH-1000XM5"),
+        )
+
+    # 30% drop (25000 -> 17500) -> flagged as unverified, sends notice
+    t_drop = datetime(2026, 12, 6, 9, 0)
     r1 = pa.process_product(
-        conn, product, use_llm=False, now=t1,
+        conn, product, use_llm=False, now=t_drop,
         search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
-        fetch_fn=lambda u: (12000.0, "Sony WH-1000XM5"),
+        fetch_fn=lambda u: (17500.0, "Sony WH-1000XM5"),
     )
     assert r1["verdict"] == "WAIT" and r1["alerted"] is False
     assert len(sent) == 1 and "unverified price" in sent[0]
-    assert pa.history_prices(conn, product.name, now=t1) == [25000.0]
 
-    # Next reading confirms the same 12000 price -> verified BUY NOW, and separate cooldown allows real alert!
-    t2 = t1 + timedelta(hours=10)
+    # Next reading within 3% (17600) from SAME store with source=page -> clears and sends BUY NOW despite notice cooldown!
     r2 = pa.process_product(
-        conn, product, use_llm=False, now=t2,
+        conn, product, use_llm=False, now=t_drop + timedelta(hours=6),
         search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
-        fetch_fn=lambda u: (12000.0, "Sony WH-1000XM5"),
+        fetch_fn=lambda u: (17600.0, "Sony WH-1000XM5"),
     )
     assert r2["verdict"] == "BUY NOW" and r2["alerted"] is True
     assert len(sent) == 2 and "BUY NOW" in sent[1]

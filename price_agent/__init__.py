@@ -60,19 +60,21 @@ from .notify import (
     tg_send_photo,
 )
 from .storage import (
+    confirm_latest_suspect,
     connect,
     consecutive_failures,
     history_prices,
     history_rows,
     last_alert_price,
     last_best_price,
-    last_suspect_price,
+    last_suspect_row,
     meta_get,
     meta_set,
     recent_verdicts,
     save_observations,
     save_verdict,
     store_health_stats,
+    store_history_prices,
 )
 from .telegram_bot import (
     HELP_TEXT,
@@ -100,13 +102,13 @@ __all__ = [
     "estimate_market_price", "extract_price_from_html", "extract_prices", "fetch_page_price",
     "find_in_config", "format_alert", "get_event_context", "handle_text", "history_prices",
     "history_rows", "import_products", "is_retailer", "is_sudden_drop", "last_alert_price",
-    "last_best_price", "last_suspect_price", "list_products", "listen_forever", "load_env", "load_products", "main",
+    "last_best_price", "last_suspect_row", "list_products", "listen_forever", "load_env", "load_products", "main",
     "maybe_send_weekly_digest", "meta_get", "meta_set", "name_matches", "notify", "parse_command",
     "parse_llm_json", "parse_product_line", "parse_target", "pick_best", "plausible", "poll_inbox",
     "process_product", "product_history_text", "product_list_text", "recent_verdicts",
     "remove_product", "render_price_chart", "rule_based_verdict", "run_all", "save_observations",
     "save_verdict", "send_whatsapp", "set_product_paused", "setup_logging", "should_alert",
-    "show_history", "split_name_and_price", "store_health_stats", "store_name",
+    "show_history", "split_name_and_price", "store_health_stats", "store_history_prices", "store_name",
     "sync_telegram_commands", "telegram_setup", "tg_call", "tg_get_updates", "tg_send",
     "tg_send_photo",
 ]

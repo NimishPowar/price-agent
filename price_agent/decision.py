@@ -16,23 +16,28 @@ def detect_anomaly(current: float, history: list[float], other_store_prices: lis
     if len(history) >= 5:
         med = statistics.median(history)
         mad = statistics.median(abs(h - med) for h in history)
+        direction = "down" if current < med else "up"
         if mad == 0:
             if med > 0 and abs(current - med) / med > 0.25:
-                return {"flag": True, "reason": f"differs >25% from flat median ₹{med:,.0f}", "score": None}
+                return {"flag": True, "direction": direction,
+                        "reason": f"differs >25% from flat median ₹{med:,.0f}", "score": None}
         else:
             z = 0.6745 * (current - med) / mad
             if abs(z) > 3.5 and (med == 0 or abs(current - med) / med > 0.10):
-                return {"flag": True, "reason": f"modified z-score {z:.2f} vs median ₹{med:,.0f}", "score": round(z, 2)}
+                return {"flag": True, "direction": direction,
+                        "reason": f"modified z-score {z:.2f} vs median ₹{med:,.0f}", "score": round(z, 2)}
 
     if history and current <= history[-1] * SUDDEN_DROP_RATIO:
-        return {"flag": True, "reason": f"dropped >=40% from last ₹{history[-1]:,.0f}", "score": None}
+        return {"flag": True, "direction": "down",
+                "reason": f"dropped >=40% from last ₹{history[-1]:,.0f}", "score": None}
 
     if other_store_prices:
         other_med = statistics.median(other_store_prices)
         if other_med > 0 and current < other_med * 0.6:
-            return {"flag": True, "reason": f"<60% of other stores' median ₹{other_med:,.0f}", "score": None}
+            return {"flag": True, "direction": "down",
+                    "reason": f"<60% of other stores' median ₹{other_med:,.0f}", "score": None}
 
-    return {"flag": False, "reason": "", "score": None}
+    return {"flag": False, "direction": None, "reason": "", "score": None}
 
 
 def compute_stats(current: float, history: list[float]) -> dict:
