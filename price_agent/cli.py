@@ -71,13 +71,14 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
     stats = compute_stats(best.price, history)
     save_observations(conn, run_ts, product.name, observations, best)
 
+    rules = rule_based_verdict(best.price, product.target_price, stats)
     verdict, engine = None, "rules"
     if use_llm:
         events = get_event_context(product, now, search_fn)
         prompt = build_prompt(product, best, stats, recent_verdicts(conn, product.name), events, now)
         verdict, engine = ask_gemini(prompt)
     if verdict is None:
-        verdict, engine = rule_based_verdict(best.price, product.target_price, stats), "rules"
+        verdict, engine = rules, "rules"
 
     alerted = False
     confirmed_stores = len({o.store for o in observations if o.source == "page" and o.price <= best.price * 1.15})
@@ -95,7 +96,8 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
     else:
         log.info("Alert suppressed by cooldown for %s", product.name)
 
-    save_verdict(conn, run_ts, product, best.price, best.store, verdict, engine, alerted)
+    save_verdict(conn, run_ts, product, best.price, best.store, verdict, engine, alerted,
+                 rules_verdict=rules["verdict"])
     log.info("%s -> %s @ ₹%s (%s, %s) | %s", product.name, verdict["verdict"], f"{best.price:,.0f}",
              best.store, engine, verdict["reason"])
     return {"product": product.name, "price": best.price, "verdict": verdict["verdict"], "alerted": alerted}

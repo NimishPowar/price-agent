@@ -3,23 +3,23 @@
 Why the project is built the way it is, and what has and has not been verified.
 Update this file when a decision changes.
 
-## Project status (as of 2026-11-28)
+## Project status (as of 2026-12-07)
 
-**Built:** the full pipeline, the Telegram chat interface, command-line product management, three scheduled jobs, 39 offline tests, and documentation.
+**Built:** modular `price_agent/` package, Telegram chat interface (`/list`, `/target`, `/url`, `/history`, `/chart`, `/digest`, `/pause`, `/resume`, `/remove`, `/check`, direct link pasting), CLI product management, Windows Task Scheduler jobs, GitHub Actions CI, 39 offline tests, and documentation (including `docs/MEASUREMENT_AND_AI_PLAN.md`).
 
 **History, in order:**
 1. Initial build: collection, SQLite history, statistics, Gemini verdicts with a rule-based fallback, WhatsApp alerts, scheduling script, 15 tests.
 2. Product management from the command line (`--add`, `--import-file`, `--list`, `--remove`) so products are not edited in JSON by hand.
-3. Telegram chat interface (add products by message, `/list`, `/target`, `/remove`, `/check`), alert routing through Telegram with WhatsApp as a fallback, an inbox job every 10 minutes, 24 more tests. A quoting bug in the PowerShell script was found and fixed in the same step.
-4. Documentation (this folder).
+3. Telegram chat interface, alert routing through Telegram with WhatsApp fallback, inbox scheduler job, 24 tests.
+4. Phase 0 live verification (Gemini `gemini-3.5-flash-lite`, Telegram bot, Amazon/Flipkart/Blinkit scraping, Windows Task Scheduler) + Phase 1 safety guards (page-only alerts, sudden-drop guard, debug HTML capture, 3-run failure notices).
+5. Modular split into `price_agent/`, `/url`, `/history`, `/chart`, `/digest`, `/pause`/`/resume`, relative-low/median alerts, GitHub Actions CI, and `rules_verdict` shadow logging.
 
 | Verified | Not yet verified |
 |---|---|
-| All 39 tests pass offline | Live price retrieval from Amazon.in, Flipkart, Croma and others |
-| CLI starts and handles missing config and keys sensibly | A real Gemini response, and which model names the key accepts |
-| Chat parsing, command flows, authorization, offsets (with fakes) | Real Telegram and CallMeBot delivery |
-| | `setup_tasks.ps1` running on Windows |
-| | Behavior over weeks (history quality, alert noise) |
+| All 39 tests pass offline | 40+ labelled extraction eval (`eval/run_eval.py`) |
+| Live price retrieval on `flipkart.com`, `blinkit.com`, `amazon.in` | 14-day verdict backtest (`eval/backtest.py`, matures Dec 12+) |
+| Live Gemini (`gemini-3.5-flash-lite`) & Telegram delivery | CallMeBot WhatsApp fallback |
+| Windows Task Scheduler running (`PriceAgent-Morning`, `Evening`, `Inbox`) | |
 
 Do not describe the project as "running in production" until the right-hand column is checked off. See `ROADMAP.md`.
 

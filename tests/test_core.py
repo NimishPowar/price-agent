@@ -139,3 +139,45 @@ def test_weekly_digest_sends_once_on_sunday(tmp_path, monkeypatch):
     assert pa.maybe_send_weekly_digest(conn, cfg, now=sunday) is True
     assert pa.maybe_send_weekly_digest(conn, cfg, now=sunday) is False
     assert len(sent) == 1 and "Weekly Price Digest" in sent[0]
+
+
+def test_shadow_logging_upgrades_old_db_and_records_rules_verdict(tmp_path, monkeypatch):
+    import sqlite3
+
+    db_path = tmp_path / "old.db"
+    old = sqlite3.connect(db_path)
+    old.executescript(
+        "CREATE TABLE verdicts (id INTEGER PRIMARY KEY AUTOINCREMENT, run_ts TEXT NOT NULL, "
+        "product TEXT NOT NULL, verdict TEXT NOT NULL, confidence INTEGER, reason TEXT, "
+        "current_price REAL, store TEXT, target_price REAL, engine TEXT, alerted INTEGER NOT NULL DEFAULT 0);"
+        "INSERT INTO verdicts(run_ts, product, verdict, current_price, engine, alerted) "
+        "VALUES ('2026-11-28T09:00:00', 'Sony WH-1000XM5', 'WAIT', 24989, 'gemini-3.5-flash-lite', 0);"
+    )
+    old.close()
+
+    conn = pa.connect(db_path)
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(verdicts)").fetchall()}
+    assert "rules_verdict" in cols
+    assert conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0] == 1
+
+    product = pa.Product("Sony WH-1000XM5", 22000)
+    monkeypatch.setattr("price_agent.cli.notify", lambda msg: True)
+    monkeypatch.setattr(
+        "price_agent.cli.ask_gemini",
+        lambda prompt: ({"verdict": "BUY NOW", "confidence": 85, "reason": "test", "next_sale": "unknown"}, "gemini-test"),
+    )
+    pa.process_product(
+        conn, product, use_llm=True, dry_run=True, now=datetime(2026, 12, 7, 9, 0),
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+        fetch_fn=lambda u: (24989.0, "Sony WH-1000XM5"),
+    )
+    row = conn.execute("SELECT verdict, engine, rules_verdict FROM verdicts ORDER BY id DESC LIMIT 1").fetchone()
+    assert dict(row) == {"verdict": "BUY NOW", "engine": "gemini-test", "rules_verdict": "WAIT"}
+
+    pa.process_product(
+        conn, product, use_llm=False, dry_run=True, now=datetime(2026, 12, 7, 19, 0),
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+        fetch_fn=lambda u: (24989.0, "Sony WH-1000XM5"),
+    )
+    row2 = conn.execute("SELECT verdict, engine, rules_verdict FROM verdicts ORDER BY id DESC LIMIT 1").fetchone()
+    assert dict(row2) == {"verdict": "WAIT", "engine": "rules", "rules_verdict": "WAIT"}

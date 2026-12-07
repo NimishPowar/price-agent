@@ -30,17 +30,27 @@ CREATE TABLE IF NOT EXISTS verdicts (
     store TEXT,
     target_price REAL,
     engine TEXT,
-    alerted INTEGER NOT NULL DEFAULT 0
+    alerted INTEGER NOT NULL DEFAULT 0,
+    rules_verdict TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_verdicts_product_ts ON verdicts(product, run_ts);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """Safely upgrade existing databases with new nullable columns."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(verdicts)").fetchall()}
+    if "rules_verdict" not in cols:
+        conn.execute("ALTER TABLE verdicts ADD COLUMN rules_verdict TEXT")
+        conn.commit()
+
+
 def connect(db_path: Path = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30)  # scheduled runs can overlap
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    _ensure_columns(conn)
     return conn
 
 
@@ -75,12 +85,13 @@ def recent_verdicts(conn, product: str, limit: int = 5) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def save_verdict(conn, run_ts, product: Product, price, store, verdict: dict, engine: str, alerted: bool) -> None:
+def save_verdict(conn, run_ts, product: Product, price, store, verdict: dict, engine: str, alerted: bool,
+                 rules_verdict: str | None = None) -> None:
     conn.execute(
         "INSERT INTO verdicts(run_ts, product, verdict, confidence, reason, current_price, store,"
-        " target_price, engine, alerted) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        " target_price, engine, alerted, rules_verdict) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (run_ts, product.name, verdict["verdict"], verdict.get("confidence"), verdict.get("reason"),
-         price, store, product.target_price, engine, 1 if alerted else 0),
+         price, store, product.target_price, engine, 1 if alerted else 0, rules_verdict),
     )
     conn.commit()
 
