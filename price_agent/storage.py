@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS prices (
     price REAL NOT NULL,
     url TEXT,
     source TEXT,
-    is_best INTEGER NOT NULL DEFAULT 0
+    is_best INTEGER NOT NULL DEFAULT 0,
+    suspect INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_prices_product_ts ON prices(product, run_ts);
 CREATE TABLE IF NOT EXISTS verdicts (
@@ -40,10 +41,13 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 
 def _ensure_columns(conn: sqlite3.Connection) -> None:
     """Safely upgrade existing databases with new nullable columns."""
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(verdicts)").fetchall()}
-    if "rules_verdict" not in cols:
+    price_cols = {r["name"] for r in conn.execute("PRAGMA table_info(prices)").fetchall()}
+    if "suspect" not in price_cols:
+        conn.execute("ALTER TABLE prices ADD COLUMN suspect INTEGER NOT NULL DEFAULT 0")
+    verdict_cols = {r["name"] for r in conn.execute("PRAGMA table_info(verdicts)").fetchall()}
+    if "rules_verdict" not in verdict_cols:
         conn.execute("ALTER TABLE verdicts ADD COLUMN rules_verdict TEXT")
-        conn.commit()
+    conn.commit()
 
 
 def connect(db_path: Path = DB_PATH) -> sqlite3.Connection:
@@ -54,10 +58,11 @@ def connect(db_path: Path = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
-def save_observations(conn, run_ts: str, product: str, observations: list, best) -> None:
+def save_observations(conn, run_ts: str, product: str, observations: list, best, suspect: bool = False) -> None:
     conn.executemany(
-        "INSERT INTO prices(run_ts, product, store, price, url, source, is_best) VALUES (?,?,?,?,?,?,?)",
-        [(run_ts, product, o.store, o.price, o.url, o.source, 1 if o is best else 0) for o in observations],
+        "INSERT INTO prices(run_ts, product, store, price, url, source, is_best, suspect) VALUES (?,?,?,?,?,?,?,?)",
+        [(run_ts, product, o.store, o.price, o.url, o.source, 1 if o is best else 0,
+          1 if (suspect and o is best) else 0) for o in observations],
     )
     conn.commit()
 
@@ -65,7 +70,7 @@ def save_observations(conn, run_ts: str, product: str, observations: list, best)
 def history_prices(conn, product: str, days: int = HISTORY_DAYS, now: datetime | None = None) -> list[float]:
     since = ((now or datetime.now()) - timedelta(days=days)).isoformat(timespec="seconds")
     rows = conn.execute(
-        "SELECT price FROM prices WHERE product=? AND is_best=1 AND run_ts>=? ORDER BY run_ts",
+        "SELECT price FROM prices WHERE product=? AND is_best=1 AND suspect=0 AND run_ts>=? ORDER BY run_ts",
         (product, since),
     ).fetchall()
     return [r["price"] for r in rows]
@@ -73,7 +78,8 @@ def history_prices(conn, product: str, days: int = HISTORY_DAYS, now: datetime |
 
 def history_rows(conn, product: str, limit: int = 60) -> list[sqlite3.Row]:
     return conn.execute(
-        "SELECT run_ts, store, price, source FROM prices WHERE product=? AND is_best=1 ORDER BY run_ts DESC, id DESC LIMIT ?",
+        "SELECT run_ts, store, price, source FROM prices WHERE product=? AND is_best=1 AND suspect=0 "
+        "ORDER BY run_ts DESC, id DESC LIMIT ?",
         (product, limit),
     ).fetchall()
 
@@ -107,10 +113,21 @@ def last_alert_price(conn, product: str, hours: int = ALERT_COOLDOWN_HOURS, now:
 
 def last_best_price(conn, product: str) -> float | None:
     row = conn.execute(
-        "SELECT price FROM prices WHERE product=? AND is_best=1 ORDER BY run_ts DESC, id DESC LIMIT 1",
+        "SELECT price FROM prices WHERE product=? AND is_best=1 AND suspect=0 ORDER BY run_ts DESC, id DESC LIMIT 1",
         (product,),
     ).fetchone()
     return row["price"] if row else None
+
+
+def last_suspect_price(conn, product: str) -> float | None:
+    """Return the most recent best price only if that latest reading was marked suspect."""
+    row = conn.execute(
+        "SELECT price, suspect FROM prices WHERE product=? AND is_best=1 ORDER BY run_ts DESC, id DESC LIMIT 1",
+        (product,),
+    ).fetchone()
+    if row and row["suspect"]:
+        return row["price"]
+    return None
 
 
 def consecutive_failures(conn, product: str, limit: int = 10) -> int:

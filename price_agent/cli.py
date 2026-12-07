@@ -22,11 +22,10 @@ from .config import (
     remove_product,
     setup_logging,
 )
-from .decision import ask_gemini, build_prompt, compute_stats, rule_based_verdict
+from .decision import ask_gemini, build_prompt, compute_stats, detect_anomaly, rule_based_verdict
 from .notify import (
     cooldown_allows,
     format_alert,
-    is_sudden_drop,
     notify,
     send_whatsapp,
     should_alert,
@@ -37,7 +36,7 @@ from .storage import (
     consecutive_failures,
     history_prices,
     last_alert_price,
-    last_best_price,
+    last_suspect_price,
     meta_get,
     meta_set,
     recent_verdicts,
@@ -45,6 +44,19 @@ from .storage import (
     save_verdict,
 )
 from .telegram_bot import digest_text, listen_forever, poll_inbox, telegram_setup
+
+
+def _unverified_cooldown_allows(conn, product: str, now: datetime, hours: int = 24) -> bool:
+    key = f"suspect_alert:{product}"
+    raw = meta_get(conn, key)
+    if raw:
+        try:
+            if (now - datetime.fromisoformat(raw)).total_seconds() < hours * 3600:
+                return False
+        except ValueError:
+            pass
+    meta_set(conn, key, now.isoformat(timespec="seconds"))
+    return True
 
 
 def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
@@ -66,12 +78,29 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
                    "Send /url <item> <link> in Telegram to add a direct link.")
         return {"product": product.name, "price": None, "verdict": "WAIT", "alerted": False}
 
-    prev_price = last_best_price(conn, product.name)
+    prev_suspect = last_suspect_price(conn, product.name)
     history = history_prices(conn, product.name, now=now)
+    other_store_prices = [o.price for o in observations if o.source == "page" and o.store != best.store]
+    anomaly = detect_anomaly(best.price, history, other_store_prices)
+    confirmed_stores = len({o.store for o in observations if o.source == "page" and o.price <= best.price * 1.15})
+    confirmed_next = prev_suspect is not None and abs(best.price - prev_suspect) / prev_suspect <= 0.15
+    is_unverified = anomaly["flag"] and confirmed_stores < 2 and not confirmed_next
+
     stats = compute_stats(best.price, history)
-    save_observations(conn, run_ts, product.name, observations, best)
+    save_observations(conn, run_ts, product.name, observations, best, suspect=is_unverified)
 
     rules = rule_based_verdict(best.price, product.target_price, stats)
+    if is_unverified:
+        log.warning("Unverified price for %s: ₹%s (%s)", product.name, f"{best.price:,.0f}", anomaly["reason"])
+        verdict = {"verdict": "WAIT", "confidence": 0, "reason": f"Unverified price: {anomaly['reason']}",
+                   "next_sale": "unknown"}
+        if not dry_run and _unverified_cooldown_allows(conn, product.name, now):
+            notify(f"Price Agent: unverified price ₹{best.price:,.0f} for {product.name} "
+                   f"({anomaly['reason']}). Rechecking next run.")
+        save_verdict(conn, run_ts, product, best.price, best.store, verdict, "anomaly", False,
+                     rules_verdict=rules["verdict"])
+        return {"product": product.name, "price": best.price, "verdict": "WAIT", "alerted": False}
+
     verdict, engine = None, "rules"
     if use_llm:
         events = get_event_context(product, now, search_fn)
@@ -81,13 +110,9 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
         verdict, engine = rules, "rules"
 
     alerted = False
-    confirmed_stores = len({o.store for o in observations if o.source == "page" and o.price <= best.price * 1.15})
     if not should_alert(best.price, product.target_price, verdict["verdict"], best.source, stats):
         if best.source != "page" and should_alert(best.price, product.target_price, verdict["verdict"], "page", stats):
             log.info("Alert suppressed for %s: snippet-only price ₹%s", product.name, f"{best.price:,.0f}")
-    elif is_sudden_drop(prev_price, best.price) and confirmed_stores < 2:
-        log.warning("Sudden drop suppressed for %s: ₹%s -> ₹%s (single unverified source)",
-                    product.name, f"{prev_price:,.0f}", f"{best.price:,.0f}")
     elif cooldown_allows(last_alert_price(conn, product.name, now=now), best.price):
         if dry_run:
             log.info("[dry-run] would send:\n%s", format_alert(product, best, stats, verdict))

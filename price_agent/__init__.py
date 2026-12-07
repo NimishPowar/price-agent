@@ -45,7 +45,7 @@ from .config import (
     set_product_paused,
     setup_logging,
 )
-from .decision import ask_gemini, build_prompt, compute_stats, parse_llm_json, rule_based_verdict
+from .decision import ask_gemini, build_prompt, compute_stats, detect_anomaly, parse_llm_json, rule_based_verdict
 from .notify import (
     cooldown_allows,
     format_alert,
@@ -66,6 +66,7 @@ from .storage import (
     history_rows,
     last_alert_price,
     last_best_price,
+    last_suspect_price,
     meta_get,
     meta_set,
     recent_verdicts,
@@ -99,7 +100,7 @@ __all__ = [
     "estimate_market_price", "extract_price_from_html", "extract_prices", "fetch_page_price",
     "find_in_config", "format_alert", "get_event_context", "handle_text", "history_prices",
     "history_rows", "import_products", "is_retailer", "is_sudden_drop", "last_alert_price",
-    "last_best_price", "list_products", "listen_forever", "load_env", "load_products", "main",
+    "last_best_price", "last_suspect_price", "list_products", "listen_forever", "load_env", "load_products", "main",
     "maybe_send_weekly_digest", "meta_get", "meta_set", "name_matches", "notify", "parse_command",
     "parse_llm_json", "parse_product_line", "parse_target", "pick_best", "plausible", "poll_inbox",
     "process_product", "product_history_text", "product_list_text", "recent_verdicts",
