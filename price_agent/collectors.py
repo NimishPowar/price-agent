@@ -1,0 +1,242 @@
+"""Price extraction, retailer page fetching, DuckDuckGo search, and event context."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from urllib.parse import urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+from .config import (
+    DEBUG_DIR,
+    MAX_DEBUG_FILES,
+    MAX_PAGE_FETCHES,
+    PLAUSIBLE_HIGH,
+    PLAUSIBLE_LOW,
+    REQUEST_HEADERS,
+    RETAILERS,
+    Product,
+    _to_float,
+    log,
+)
+
+PRICE_RE = re.compile(
+    r"(?:₹|Rs\.?|INR)\s*([0-9]{1,3}(?:,[0-9]{2,3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)",
+    re.IGNORECASE,
+)
+
+
+def extract_prices(text: str) -> list[float]:
+    """All rupee amounts in free text, ignoring EMI / per-month figures."""
+    prices = []
+    for match in PRICE_RE.finditer(text or ""):
+        tail = text[match.end(): match.end() + 18].lower()
+        if "emi" in tail or "/m" in tail or "per month" in tail or "month" in tail:
+            continue
+        value = _to_float(match.group(1))
+        if value:
+            prices.append(value)
+    return prices
+
+
+def _price_from_jsonld(node) -> float | None:
+    """Extract price from JSON-LD, preferring Product/Offer nodes over arbitrary nested dicts."""
+    if isinstance(node, list):
+        for item in node:
+            found = _price_from_jsonld(item)
+            if found:
+                return found
+        return None
+    if not isinstance(node, dict):
+        return None
+
+    node_type = str(node.get("@type", "")).lower()
+    if any(t in node_type for t in ("product", "offer")) or not node_type:
+        for key in ("price", "lowPrice"):
+            if key in node:
+                found = _to_float(node[key])
+                if found:
+                    return found
+        if "offers" in node:
+            found = _price_from_jsonld(node["offers"])
+            if found:
+                return found
+
+    for key, value in node.items():
+        if key == "offers":
+            continue
+        if isinstance(value, (dict, list)):
+            found = _price_from_jsonld(value)
+            if found:
+                return found
+    return None
+
+
+def extract_price_from_html(html: str) -> tuple[float | None, str]:
+    """Return (price, page_title). Tries JSON-LD, meta tags, Amazon selector, itemprop."""
+    soup = BeautifulSoup(html, "html.parser")
+    title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
+
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(tag.string or tag.get_text() or "")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        price = _price_from_jsonld(data)
+        if price:
+            return price, title
+
+    for prop in ("product:price:amount", "og:price:amount"):
+        meta = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
+        if meta and meta.get("content"):
+            price = _to_float(meta["content"])
+            if price:
+                return price, title
+
+    amazon = soup.select_one("span.a-price span.a-offscreen")
+    if amazon:
+        prices = extract_prices(amazon.get_text()) or [_to_float(amazon.get_text().replace("₹", ""))]
+        if prices and prices[0]:
+            return prices[0], title
+
+    node = soup.find(attrs={"itemprop": "price"})
+    if node:
+        price = _to_float(node.get("content") or node.get_text())
+        if price:
+            return price, title
+    return None, title
+
+
+def store_name(url: str) -> str:
+    host = urlparse(url).netloc.lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _save_debug_html(url: str, html: str, reason: str) -> None:
+    """Save failed HTML (bounded to MAX_DEBUG_FILES) so parser fixes are fast."""
+    try:
+        DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        host = re.sub(r"[^a-z0-9._-]+", "_", store_name(url) or "page")
+        path = DEBUG_DIR / f"{stamp}_{host}_{reason}.html"
+        path.write_text(html[:200_000], encoding="utf-8", errors="replace")
+        files = sorted(DEBUG_DIR.glob("*.html"), key=lambda p: p.stat().st_mtime)
+        for old in files[:-MAX_DEBUG_FILES]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def fetch_page_price(url: str) -> tuple[float | None, str]:
+    try:
+        resp = requests.get(url, headers=REQUEST_HEADERS, timeout=15)
+    except requests.RequestException as exc:
+        log.warning("fetch failed %s: %s", url, exc)
+        return None, ""
+    if resp.status_code != 200:
+        log.warning("fetch %s -> HTTP %s", url, resp.status_code)
+        return None, ""
+    head = resp.text[:6000].lower()
+    if "captcha" in head or "robot check" in head or "automated access" in head:
+        log.warning("bot-check page for %s", url)
+        _save_debug_html(url, resp.text, "botcheck")
+        return None, ""
+    price, title = extract_price_from_html(resp.text)
+    if price is None:
+        log.warning("no price selector matched for %s", url)
+        _save_debug_html(url, resp.text, "noprice")
+    return price, title
+
+
+def is_retailer(url: str) -> bool:
+    host = store_name(url)
+    return any(host == d or host.endswith("." + d) for d in RETAILERS)
+
+
+def plausible(price: float, target: float | None) -> bool:
+    if not target:  # unknown target (market lookup for a chat-added product)
+        return price >= 100
+    return target * PLAUSIBLE_LOW <= price <= target * PLAUSIBLE_HIGH
+
+
+def name_matches(product_name: str, text: str, threshold: float = 0.6) -> bool:
+    tokens = [t for t in re.findall(r"[a-z0-9]+", product_name.lower()) if len(t) > 1 or t.isdigit()]
+    if not tokens:
+        return True
+    haystack = re.sub(r"[^a-z0-9]+", " ", (text or "").lower())
+    hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", haystack))
+    return hits / len(tokens) >= threshold
+
+
+def ddg_text(query: str, max_results: int = 8, region: str = "in-en") -> list[dict]:
+    try:
+        try:
+            from ddgs import DDGS  # current package name
+        except ImportError:
+            from duckduckgo_search import DDGS  # legacy name
+        with DDGS() as ddgs:
+            return list(ddgs.text(query, region=region, max_results=max_results))
+    except Exception as exc:  # search is best-effort; never crash the run
+        log.warning("search failed for %r: %s", query, exc)
+        return []
+
+
+@dataclass
+class Observation:
+    store: str
+    price: float
+    url: str
+    source: str  # "page" (parsed from retailer page) or "snippet" (from search result text)
+
+
+def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_page_price) -> list[Observation]:
+    observations: list[Observation] = []
+
+    for url in product.urls:  # URLs you supplied are trusted: no name matching
+        price, _ = fetch_fn(url)
+        if price and plausible(price, product.target_price):
+            observations.append(Observation(store_name(url), price, url, "page"))
+
+    page_fetches = 0
+    for result in search_fn(product.query):
+        url = result.get("href", "")
+        if not url or url in product.urls or not is_retailer(url):
+            continue
+        text = f"{result.get('title', '')} {result.get('body', '')}"
+        if not name_matches(product.name, text):
+            continue
+        if page_fetches < MAX_PAGE_FETCHES:
+            page_fetches += 1
+            price, title = fetch_fn(url)
+            if price and plausible(price, product.target_price) and name_matches(product.name, title or text):
+                observations.append(Observation(store_name(url), price, url, "page"))
+                continue
+        snippet_prices = [p for p in extract_prices(text) if plausible(p, product.target_price)]
+        if snippet_prices:
+            observations.append(Observation(store_name(url), min(snippet_prices), url, "snippet"))
+    return observations
+
+
+def pick_best(observations: list[Observation]) -> Observation | None:
+    pages = [o for o in observations if o.source == "page"]
+    pool = pages or observations
+    return min(pool, key=lambda o: o.price) if pool else None
+
+
+def get_event_context(product: Product, now: datetime, search_fn=ddg_text) -> str:
+    """Upcoming sales + successor/launch chatter, trimmed to keep the prompt small."""
+    queries = [
+        f"upcoming sale India {now.strftime('%B %Y')} Amazon Great Indian Festival Flipkart Big Billion Days",
+        f"{product.name} successor new model launch India",
+    ]
+    lines = []
+    for q in queries:
+        for r in search_fn(q, max_results=4)[:4]:
+            title = (r.get("title") or "").strip()
+            body = (r.get("body") or "").strip().replace("\n", " ")[:180]
+            if title:
+                lines.append(f"- {title}: {body}")
+    return "\n".join(lines) if lines else "No event information found."

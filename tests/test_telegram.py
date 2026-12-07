@@ -174,12 +174,14 @@ def test_inbox_without_chat_id_does_nothing(env, monkeypatch):
 
 
 def test_notify_falls_back_to_whatsapp(monkeypatch):
+    import importlib
+    notify_mod = importlib.import_module("price_agent.notify")
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.setattr(pa, "send_whatsapp", lambda text: text == "hello")
+    monkeypatch.setattr(notify_mod, "send_whatsapp", lambda text: text == "hello")
     assert pa.notify("hello") is True
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
-    monkeypatch.setattr(pa, "tg_send", lambda text: True)
+    monkeypatch.setattr(notify_mod, "tg_send", lambda text: True)
     assert pa.notify("anything") is True
 
 
@@ -225,3 +227,35 @@ def test_pasting_link_directly_tracks_product_and_url(env):
     assert data[1]["name"] == "Boat Airdopes 141"
     assert data[1]["target_price"] == 1500
     assert data[1]["urls"] == ["https://www.flipkart.com/p/12345"]
+
+
+def test_pause_resume_digest_and_chart_commands(tmp_path):
+    conn = pa.connect(tmp_path / "t.db")
+    config = tmp_path / "products.json"
+    replies, photos = [], []
+    fakes = dict(
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X",
+                                             "title": "Sony WH-1000XM5 Headphones", "body": "₹23,990"}],
+        fetch_fn=lambda u: (23990.0, "Sony WH-1000XM5 Headphones"),
+        use_llm=False, dry_run=True, pause=0,
+        send_photo=lambda path, caption="": photos.append((path, caption)) or True,
+    )
+    pa.handle_text(conn, config, "Sony WH-1000XM5 under 22000", replies.append, **fakes)
+    pa.handle_text(conn, config, "/pause 1", replies.append, **fakes)
+    assert "Paused tracking" in replies[-1]
+    assert pa.load_products(config)[0].paused is True
+    assert pa.run_all(conn, pa.load_products(config), use_llm=False, pause=0) == []
+
+    pa.handle_text(conn, config, "/list", replies.append, **fakes)
+    assert "[paused]" in replies[-1]
+
+    pa.handle_text(conn, config, "/resume 1", replies.append, **fakes)
+    assert "Resumed tracking" in replies[-1]
+    assert pa.load_products(config)[0].paused is False
+
+    pa.handle_text(conn, config, "/digest", replies.append, **fakes)
+    assert "Weekly Price Digest" in replies[-1]
+    assert "Store health:" in replies[-1]
+
+    pa.handle_text(conn, config, "/chart 1", replies.append, **fakes)
+    assert len(photos) == 1 and photos[0][0].exists()

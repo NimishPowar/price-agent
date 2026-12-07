@@ -1,5 +1,7 @@
 # Price Agent: Buy vs. Wait
 
+[![Tests](https://github.com/NimishPowar/price-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/NimishPowar/price-agent/actions/workflows/tests.yml)
+
 A zero-cost Python agent that tracks product prices on Indian e-commerce sites, keeps a local price history in SQLite, asks Gemini whether to **BUY NOW** or **WAIT**, and sends alerts to Telegram (or WhatsApp via CallMeBot). You add products just by chatting with your bot. It runs from Windows Task Scheduler and uses no CPU or RAM between runs.
 
 ```
@@ -38,9 +40,11 @@ Then just message the bot:
 |---|---|
 | `Sony WH-1000XM5 under 22000` | Tracks it with a ₹22,000 target and checks it right away |
 | `I'm looking for iPhone 15 below 60k` | Same; understands `k` and `lakh` |
-| `Boat Airdopes 141` | No price given: finds the market price and sets the target 10% below it |
+| `Boat Airdopes 141` or a product URL | No price given: finds the market price and sets the target 10% below it |
 | several lines in one message | Tracks each one (up to 8 per message) |
-| `/list`, `/target 2 20000`, `/remove 2`, `/check` | Show items, change a target, stop tracking, check all prices now |
+| `/list`, `/target 2 20000`, `/url 2 <link>` | Show items, change a target, attach a direct product URL |
+| `/history 2`, `/chart 2`, `/digest` | Recent prices, price history PNG chart, weekly summary & store health |
+| `/pause 2`, `/resume 2`, `/remove 2`, `/check` | Pause/resume tracking, stop tracking, check all prices now |
 
 Only the chat id in `TELEGRAM_CHAT_ID` is obeyed. Messages from anyone else are ignored.
 

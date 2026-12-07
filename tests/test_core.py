@@ -46,7 +46,7 @@ def test_sudden_drop_guard_blocks_single_source_and_allows_two_stores(tmp_path, 
     conn = pa.connect(tmp_path / "t.db")
     product = pa.Product("Sony WH-1000XM5", 22000)
     sent = []
-    monkeypatch.setattr(pa, "notify", lambda msg: sent.append(msg) or True)
+    monkeypatch.setattr("price_agent.cli.notify", lambda msg: sent.append(msg) or True)
 
     t0 = datetime(2026, 11, 28, 9, 0)
     pa.process_product(
@@ -83,7 +83,7 @@ def test_consecutive_failures_notifies_on_third_run(tmp_path, monkeypatch):
     conn = pa.connect(tmp_path / "t.db")
     product = pa.Product("Obscure Item", 5000)
     notices = []
-    monkeypatch.setattr(pa, "notify", lambda msg: notices.append(msg) or True)
+    monkeypatch.setattr("price_agent.cli.notify", lambda msg: notices.append(msg) or True)
 
     for i in range(3):
         pa.process_product(
@@ -106,3 +106,36 @@ def test_build_prompt_handles_none_current_price_in_past_verdicts():
     past = [{"run_ts": "2026-11-29T11:29:34", "verdict": "WAIT", "current_price": None}]
     prompt = pa.build_prompt(product, best, {"n": 0}, past, "none", datetime(2026, 11, 30, 8, 35))
     assert "WAIT at no price" in prompt
+
+
+def test_should_alert_on_new_low_and_median_drop():
+    stats_low = {"n": 3, "low": 25000, "median": 26000, "vs_median_pct": -7.7}
+    assert pa.should_alert(24000, 20000, "WAIT", "page", stats_low) is True
+    stats_med = {"n": 5, "low": 22000, "median": 28000, "vs_median_pct": -14.3}
+    assert pa.should_alert(24000, 20000, "WAIT", "page", stats_med) is True
+    assert pa.should_alert(24000, 20000, "WAIT", "snippet", stats_med) is False
+
+
+def test_render_price_chart_creates_png(tmp_path):
+    rows = [
+        {"run_ts": "2026-12-03T09:00:00", "price": 24000.0},
+        {"run_ts": "2026-12-02T09:00:00", "price": 25500.0},
+        {"run_ts": "2026-12-01T09:00:00", "price": 25000.0},
+    ]
+    out = pa.render_price_chart("Sony WH-1000XM5", rows, 22000.0, tmp_path / "chart.png")
+    assert out is not None and out.exists() and out.stat().st_size > 1000
+
+
+def test_weekly_digest_sends_once_on_sunday(tmp_path, monkeypatch):
+    conn = pa.connect(tmp_path / "t.db")
+    cfg = tmp_path / "products.json"
+    pa.add_product(cfg, "Sony WH-1000XM5", 22000)
+    sent = []
+    monkeypatch.setattr("price_agent.cli.notify", lambda msg: sent.append(msg) or True)
+
+    monday = datetime(2026, 12, 7, 9, 0)
+    assert pa.maybe_send_weekly_digest(conn, cfg, now=monday) is False
+    sunday = datetime(2026, 12, 6, 9, 0)
+    assert pa.maybe_send_weekly_digest(conn, cfg, now=sunday) is True
+    assert pa.maybe_send_weekly_digest(conn, cfg, now=sunday) is False
+    assert len(sent) == 1 and "Weekly Price Digest" in sent[0]

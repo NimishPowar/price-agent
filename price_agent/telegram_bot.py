@@ -1,0 +1,379 @@
+"""Telegram bot command parsing, chat handlers, and inbox polling."""
+from __future__ import annotations
+
+import os
+import re
+import statistics
+import time
+from datetime import datetime
+from pathlib import Path
+
+from .charts import render_price_chart
+from .collectors import collect_observations, ddg_text, fetch_page_price, store_name
+from .config import (
+    DEBUG_DIR,
+    Product,
+    _read_config,
+    _to_float,
+    add_product,
+    add_url_to_product,
+    find_in_config,
+    load_products,
+    log,
+    remove_product,
+    set_product_paused,
+)
+from .notify import sync_telegram_commands, tg_call, tg_get_updates, tg_send, tg_send_photo
+from .storage import history_prices, history_rows, meta_get, meta_set, store_health_stats
+
+HELP_TEXT = (
+    "Tell me what to track:\n"
+    "• Sony WH-1000XM5 under 22000\n"
+    "• I'm looking for iPhone 15 below 60k\n"
+    "• Just a name or link, and I'll set the target 10% below market price\n"
+    "• Several products: send one per line\n\n"
+    "/list - what I'm tracking\n"
+    "/target 2 20000 - change the target of item 2\n"
+    "/url 2 https://... - attach a direct product link\n"
+    "/history 2 - recent prices and recorded low\n"
+    "/chart 2 - price history chart\n"
+    "/digest - weekly summary & store health\n"
+    "/pause 2 | /resume 2 - pause or resume tracking\n"
+    "/remove 2 - stop tracking item 2\n"
+    "/check - check all prices now"
+)
+MAX_ITEMS_PER_MESSAGE = 8
+UNIT_MULTIPLIER = {"k": 1_000, "thousand": 1_000, "lakh": 100_000, "lakhs": 100_000, "lac": 100_000, "lacs": 100_000}
+
+PRICE_TAIL = re.compile(
+    r"(?P<kw>\b(?:under|below|within|upto|up\s+to|less\s+than|max|maximum|around|budget|at|for)\b|<=?)?"
+    r"\s*(?P<cur>₹|rs\.?|inr)?\s*"
+    r"(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>k|thousand|lakhs?|lacs?)?\s*$",
+    re.IGNORECASE,
+)
+TRACK_PREFIX = re.compile(
+    r"^\s*(?:[-*•]\s+|\d+[.)]\s+)?"
+    r"(?:/track(?:@\w+)?\b\s*|(?:please\s+)?(?:track|watch|add|find|buy)\s+|"
+    r"(?:i(?:'|’)?m|i\s+am)\s+looking\s+(?:for|to\s+buy)\s+|looking\s+for\s+|i\s+want\s+(?:to\s+buy\s+)?|)",
+    re.IGNORECASE,
+)
+
+
+def split_name_and_price(text: str, strict: bool = True) -> tuple[str, float | None]:
+    """'Sony WH-1000XM5 under 22k' -> ('Sony WH-1000XM5', 22000.0)."""
+    s = text.strip().rstrip(" .!?,")
+    clean = lambda v: v.strip(" ,-–—:")
+    match = PRICE_TAIL.search(s)
+    if not match:
+        return clean(s), None
+    number = _to_float(match.group("num"))
+    unit = (match.group("unit") or "").lower()
+    if number is None:
+        return clean(s), None
+    value = number * UNIT_MULTIPLIER.get(unit, 1)
+    explicit = bool(match.group("kw") or match.group("cur") or unit)
+    if value < 100 or (strict and not explicit and value < 1000):
+        return clean(s), None
+    return clean(s[: match.start()]), value
+
+
+def parse_command(text: str) -> dict:
+    s = (text or "").strip()
+    if not s:
+        return {"cmd": "empty"}
+    first, _, rest = s.partition(" ")
+    word = re.sub(r"@\w+$", "", first.lower())
+    rest = rest.strip()
+    if word in ("/start", "/help", "help"):
+        return {"cmd": "help"}
+    if word in ("/list", "/products") or (word == "list" and not rest):
+        return {"cmd": "list"}
+    if word == "/check" or (word == "check" and not rest):
+        return {"cmd": "check"}
+    if word == "/digest" or (word == "digest" and not rest):
+        return {"cmd": "digest"}
+    if word in ("/remove", "/untrack", "remove", "untrack"):
+        return {"cmd": "remove", "arg": rest}
+    if word == "/target":
+        return {"cmd": "target", "arg": rest}
+    if word == "/url":
+        return {"cmd": "url", "arg": rest}
+    if word == "/history":
+        return {"cmd": "history", "arg": rest}
+    if word == "/chart":
+        return {"cmd": "chart", "arg": rest}
+    if word == "/pause":
+        return {"cmd": "pause", "arg": rest}
+    if word == "/resume":
+        return {"cmd": "resume", "arg": rest}
+
+    items = []
+    for line in s.splitlines():
+        line = TRACK_PREFIX.sub("", line, count=1).strip()
+        if not line:
+            continue
+        urls = re.findall(r"https?://\S+", line)
+        cleaned = re.sub(r"https?://\S+", "", line).strip()
+        name, price = split_name_and_price(cleaned)
+        if len(name) >= 3 or urls:
+            entry = {"name": name, "target": price}
+            if urls:
+                entry["urls"] = urls
+            items.append(entry)
+    return {"cmd": "track", "items": items}
+
+
+def estimate_market_price(observations: list) -> float | None:
+    pool = [o.price for o in observations if o.source == "page"] or [o.price for o in observations]
+    if not pool:
+        return None
+    median = statistics.median(pool)
+    kept = [p for p in pool if 0.5 * median <= p <= 2 * median]
+    return statistics.median(kept) if kept else median
+
+
+def product_history_text(conn, name: str, limit: int = 8) -> str:
+    rows = history_rows(conn, name, limit=limit)
+    if not rows:
+        return f"No price history yet for {name}."
+    prices = [r["price"] for r in rows]
+    lines = [
+        f"{name} (last {len(rows)}):",
+        f"Low: ₹{min(prices):,.0f} | Median: ₹{statistics.median(prices):,.0f}",
+    ]
+    for r in rows:
+        lines.append(f"• {r['run_ts'][:10]}: ₹{r['price']:,.0f} ({r['store']}, {r['source']})")
+    return "\n".join(lines)
+
+
+def product_list_text(conn, path: Path) -> str:
+    products = _read_config(path).get("products", [])
+    if not products:
+        return "I'm not tracking anything yet. Send me a product name, e.g. 'Sony WH-1000XM5 under 22000'."
+    lines = []
+    for i, item in enumerate(products, start=1):
+        row = conn.execute(
+            "SELECT price, store FROM prices WHERE product=? AND is_best=1 ORDER BY run_ts DESC LIMIT 1",
+            (item["name"],),
+        ).fetchone()
+        last = f", now ₹{row['price']:,.0f} ({row['store']})" if row else ", no price yet"
+        paused = " [paused]" if item.get("paused") else ""
+        lines.append(f"{i}. {item['name']} - target ₹{item['target_price']:,.0f}{last}{paused}")
+    return "\n".join(lines)
+
+
+def digest_text(conn, path: Path, days: int = 7, now: datetime | None = None) -> str:
+    products = _read_config(path).get("products", [])
+    lines = [f"Weekly Price Digest (last {days}d):"]
+    if not products:
+        lines.append("No products tracked.")
+    for i, item in enumerate(products, start=1):
+        prices = history_prices(conn, item["name"], days=30, now=now)
+        last = f"₹{prices[-1]:,.0f}" if prices else "no price"
+        low = f"30d low ₹{min(prices):,.0f}" if prices else "no history"
+        paused = " [paused]" if item.get("paused") else ""
+        lines.append(f"{i}. {item['name']}: {last} (target ₹{item['target_price']:,.0f}, {low}){paused}")
+
+    stores, failed = store_health_stats(conn, days=days, now=now)
+    if stores or failed:
+        lines.append("")
+        store_parts = [f"{s['store']} ({s['page_cnt']}p/{s['snippet_cnt']}s)" for s in stores[:5]]
+        lines.append("Store health: " + (", ".join(store_parts) or "none"))
+        if failed:
+            lines.append(f"Runs with no price: {failed}")
+    return "\n".join(lines)
+
+
+def _clean_page_title(title: str, fallback: str) -> str:
+    cleaned = re.sub(
+        r"\s*(?:Price\s*[-|:].*|[-|:]\s*(?:Amazon\.in|Flipkart\.com|Blinkit|Buy Online.*|Price in India.*))$",
+        "", title or "", flags=re.IGNORECASE,
+    ).strip()
+    if len(cleaned) > 60:
+        cleaned = cleaned[:60].rsplit(" ", 1)[0].strip()
+    return cleaned if len(cleaned) >= 3 else fallback
+
+
+def _track_one(conn, path, item, reply, kw) -> None:
+    from .cli import process_product  # local import avoids circular dependency
+
+    name, target, urls = item["name"], item["target"], item.get("urls", ())
+    if not name and urls:
+        _, page_title = kw["fetch_fn"](urls[0])
+        name = _clean_page_title(page_title, store_name(urls[0]) or "Tracked product")
+    if target is None:
+        reply(f"Looking up the market price for {name}...")
+        probe = collect_observations(Product(name, 0, f"{name} price India buy", tuple(urls)),
+                                     kw["search_fn"], kw["fetch_fn"])
+        market = estimate_market_price(probe)
+        if market is None:
+            reply(f"I couldn't find prices for '{name}'. Send it with a target, e.g. '{name} under 20000'.")
+            return
+        target = float(round(market * 0.9 / 100) * 100)
+        reply(f"Market price is about ₹{market:,.0f}, so I set your target 10% lower at ₹{target:,.0f}. "
+              "Change it any time with /target.")
+    result = add_product(path, name, target, urls)
+    reply(f"{result.capitalize()}: {name} (target ₹{target:,.0f}). Checking now...")
+    product = next((p for p in load_products(path) if p.name.lower() == name.lower()), None)
+    if product is None:
+        return
+    outcome = process_product(conn, product, dry_run=kw["dry_run"], use_llm=kw["use_llm"],
+                              search_fn=kw["search_fn"], fetch_fn=kw["fetch_fn"])
+    if outcome["price"] is None:
+        reply("I couldn't read a price yet. I'll keep trying on the scheduled runs. "
+              "Adding a direct product link usually fixes this.")
+    elif not outcome["alerted"]:
+        reply(f"First check: ₹{outcome['price']:,.0f} -> {outcome['verdict']}.")
+
+
+def handle_text(conn, config_path: Path, text: str, reply, *, search_fn=ddg_text, fetch_fn=fetch_page_price,
+                use_llm=True, dry_run=False, pause: float = 2, send_photo=tg_send_photo) -> None:
+    from .cli import run_all  # local import avoids circular dependency
+
+    kw = {"search_fn": search_fn, "fetch_fn": fetch_fn, "use_llm": use_llm, "dry_run": dry_run}
+    cmd = parse_command(text)
+    kind = cmd["cmd"]
+    if kind in ("help", "empty"):
+        reply(HELP_TEXT)
+    elif kind == "list":
+        reply(product_list_text(conn, config_path))
+    elif kind == "digest":
+        reply(digest_text(conn, config_path))
+    elif kind == "remove":
+        name, error = find_in_config(config_path, cmd["arg"])
+        if error:
+            reply(error)
+        else:
+            remove_product(config_path, name)
+            reply(f"Stopped tracking {name}. Its price history is kept.")
+    elif kind in ("pause", "resume"):
+        name, error = find_in_config(config_path, cmd["arg"])
+        if error:
+            reply(error)
+        else:
+            paused = kind == "pause"
+            set_product_paused(config_path, name, paused)
+            reply(f"{'Paused' if paused else 'Resumed'} tracking {name}.")
+    elif kind == "target":
+        ident, price = split_name_and_price(cmd["arg"], strict=False)
+        if price is None:
+            reply("Use: /target 2 20000 (item number or name, then the price).")
+            return
+        name, error = find_in_config(config_path, ident)
+        if error:
+            reply(error)
+        else:
+            add_product(config_path, name, price)
+            reply(f"Target for {name} is now ₹{price:,.0f}.")
+    elif kind == "url":
+        parts = cmd["arg"].rsplit(None, 1)
+        if len(parts) != 2 or not parts[1].startswith(("http://", "https://")):
+            reply("Use: /url 2 https://www.amazon.in/dp/... (item number or name, then the link).")
+            return
+        name, error = find_in_config(config_path, parts[0])
+        if error:
+            reply(error)
+        else:
+            add_url_to_product(config_path, name, parts[1])
+            reply(f"Added link for {name}.")
+    elif kind == "history":
+        name, error = find_in_config(config_path, cmd["arg"])
+        reply(error if error else product_history_text(conn, name))
+    elif kind == "chart":
+        name, error = find_in_config(config_path, cmd["arg"])
+        if error:
+            reply(error)
+            return
+        rows = history_rows(conn, name, limit=60)
+        if not rows:
+            reply(f"No price history yet for {name}.")
+            return
+        target = next((p["target_price"] for p in _read_config(config_path).get("products", [])
+                       if p["name"] == name), None)
+        chart_path = DEBUG_DIR / "chart.png"
+        if render_price_chart(name, rows, target, chart_path):
+            if not send_photo(chart_path, caption=f"{name} ({len(rows)} readings)"):
+                reply("Generated chart, but sending photo failed. Try /history instead.")
+    elif kind == "check":
+        products = [p for p in (load_products(config_path) if config_path.exists() else []) if not p.paused]
+        if not products:
+            reply("Nothing active to check. Send me a product name or /resume an item.")
+            return
+        reply(f"Checking {len(products)} product(s). This can take a few minutes...")
+        results = run_all(conn, products, dry_run=dry_run, use_llm=use_llm, pause=pause,
+                          search_fn=search_fn, fetch_fn=fetch_fn)
+        reply("\n".join(
+            f"{i}. {r['product']}: " + (f"₹{r['price']:,.0f} -> {r['verdict']}" if r["price"] else "no price found")
+            for i, r in enumerate(results, start=1)))
+    else:
+        items = cmd["items"]
+        if not items:
+            reply("I didn't catch a product name.\n\n" + HELP_TEXT)
+            return
+        if len(items) > MAX_ITEMS_PER_MESSAGE:
+            reply(f"I'll handle the first {MAX_ITEMS_PER_MESSAGE} now. Send the rest in another message.")
+        for item in items[:MAX_ITEMS_PER_MESSAGE]:
+            try:
+                _track_one(conn, config_path, item, reply, kw)
+            except Exception:
+                log.exception("Failed to track %s", item["name"])
+                reply(f"Something went wrong while adding '{item['name']}'. Details are in price_agent.log.")
+
+
+def poll_inbox(conn, config_path: Path, *, timeout: int = 0, get_updates=None, send=None, **kw) -> int:
+    """Read pending Telegram messages once. Only the chat in TELEGRAM_CHAT_ID is obeyed."""
+    allowed = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not allowed:
+        log.warning("TELEGRAM_CHAT_ID is not set; run --telegram-setup first")
+        return 0
+    get_updates = get_updates or tg_get_updates
+    send = send or tg_send
+    offset = int(meta_get(conn, "tg_offset", "0") or 0)
+    handled = 0
+    for update in get_updates(offset, timeout) or []:
+        offset = update["update_id"] + 1
+        meta_set(conn, "tg_offset", str(offset))  # advance first so a crash never replays a command
+        message = update.get("message") or {}
+        text = message.get("text")
+        if str(message.get("chat", {}).get("id", "")) != allowed:
+            log.warning("Ignored a message from an unauthorized chat")
+            continue
+        if not text:
+            continue
+        log.info("Telegram command: %s", text[:80].replace("\n", " | "))
+        handle_text(conn, config_path, text, send, **kw)
+        handled += 1
+    return handled
+
+
+def telegram_setup() -> int:
+    if not os.environ.get("TELEGRAM_BOT_TOKEN"):
+        print("Set TELEGRAM_BOT_TOKEN in .env first (create a bot with @BotFather).")
+        return 1
+    sync_telegram_commands()
+    updates = tg_call("getUpdates", {}) or []
+    chats = {}
+    for update in updates:
+        chat = (update.get("message") or {}).get("chat")
+        if chat:
+            chats[chat["id"]] = chat.get("first_name") or chat.get("title") or "?"
+    if not chats:
+        print("No messages found. Open your bot in Telegram, press Start, send 'hi', then run this again.")
+        return 1
+    for chat_id, name in chats.items():
+        print(f"Chat id {chat_id}  ({name})")
+    print("Put your id in .env as TELEGRAM_CHAT_ID=<id>")
+    return 0
+
+
+def listen_forever(conn, config_path: Path, **kw) -> None:
+    sync_telegram_commands()
+    log.info("Listening for Telegram messages (Ctrl+C to stop)")
+    while True:
+        try:
+            poll_inbox(conn, config_path, timeout=50, **kw)
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            log.exception("Inbox error")
+            time.sleep(5)

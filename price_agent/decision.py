@@ -1,0 +1,148 @@
+"""Deterministic price statistics and Gemini Buy-vs-Wait decision engine."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import statistics
+import time
+from datetime import datetime
+
+from .config import DEFAULT_MODELS, Product, log
+
+
+def compute_stats(current: float, history: list[float]) -> dict:
+    n = len(history)
+    if n == 0:
+        return {"n": 0, "current": current}
+    low, high, median = min(history), max(history), statistics.median(history)
+    return {
+        "n": n,
+        "current": current,
+        "low": low,
+        "high": high,
+        "median": median,
+        "vs_low_pct": round((current - low) / low * 100, 1),
+        "vs_median_pct": round((current - median) / median * 100, 1),
+        "pricier_share_pct": round(sum(1 for h in history if h > current) / n * 100),
+    }
+
+
+def rule_based_verdict(price: float, target: float, stats: dict) -> dict:
+    if price <= target:
+        reason = f"Price is at or below your target of ₹{target:,.0f}."
+        if stats.get("n", 0) >= 5 and price <= stats["low"] * 1.05:
+            reason += " It is also within 5% of the recorded low."
+        return {"verdict": "BUY NOW", "confidence": 60, "reason": reason, "next_sale": "unknown"}
+    gap = (price - target) / target * 100
+    return {
+        "verdict": "WAIT",
+        "confidence": 60,
+        "reason": f"Price is {gap:.0f}% above your target of ₹{target:,.0f}.",
+        "next_sale": "unknown",
+    }
+
+
+def build_prompt(product: Product, best, stats: dict, past: list, events: str, now: datetime) -> str:
+    if stats["n"]:
+        stat_text = (
+            f"history points: {stats['n']}; lowest ₹{stats['low']:,.0f}; highest ₹{stats['high']:,.0f}; "
+            f"median ₹{stats['median']:,.0f}; current is {stats['vs_low_pct']}% vs low, "
+            f"{stats['vs_median_pct']}% vs median; cheaper than {stats['pricier_share_pct']}% of past readings"
+        )
+    else:
+        stat_text = "no price history yet (first run)"
+    past_text = "\n".join(
+        f"- {r['run_ts'][:10]}: {r['verdict']} at "
+        + (f"₹{r['current_price']:,.0f}" if r["current_price"] is not None else "no price")
+        for r in past
+    ) or "none"
+    return f"""You are a careful Indian-market shopping advisor. Decide BUY NOW or WAIT.
+Use ONLY the evidence below. Do not invent sale dates or prices. If evidence is thin, say so and lean WAIT.
+
+Today: {now.strftime('%d %B %Y')}
+Product: {product.name}
+User target price: ₹{product.target_price:,.0f}
+Current best price: ₹{best.price:,.0f} at {best.store} (source: {best.source})
+Price statistics: {stat_text}
+Previous verdicts:
+{past_text}
+Web results about upcoming sales / successor launches:
+{events}
+
+Rules:
+- BUY NOW if price is at/below target and no clearly better deal is likely within ~14 days.
+- WAIT if price is above target, or a major sale/successor launch within ~14 days is likely to cut the price.
+- Keep "reason" under 40 words.
+
+Reply with JSON only:
+{{"verdict": "BUY NOW" or "WAIT", "confidence": 0-100, "reason": "...", "next_sale": "name/date or unknown"}}"""
+
+
+def parse_llm_json(text: str) -> dict | None:
+    if not text:
+        return None
+    cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not match:
+            return None
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(data, dict):
+        return None
+    verdict = str(data.get("verdict", "")).strip().upper()
+    if verdict in ("BUY", "BUY NOW"):
+        verdict = "BUY NOW"
+    elif verdict == "WAIT":
+        verdict = "WAIT"
+    else:
+        return None
+    try:
+        confidence = max(0, min(100, int(float(data.get("confidence", 50)))))
+    except (TypeError, ValueError):
+        confidence = 50
+    return {
+        "verdict": verdict,
+        "confidence": confidence,
+        "reason": str(data.get("reason", ""))[:300],
+        "next_sale": str(data.get("next_sale", "unknown"))[:120],
+    }
+
+
+def ask_gemini(prompt: str) -> tuple[dict | None, str]:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        log.info("GEMINI_API_KEY not set; using rule-based verdict")
+        return None, "rules"
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError:
+        log.warning("google-genai not installed; using rule-based verdict")
+        return None, "rules"
+
+    client = genai.Client(api_key=api_key)
+    models = [m.strip() for m in os.environ.get("GEMINI_MODELS", DEFAULT_MODELS).split(",") if m.strip()]
+    for model in models:
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json", temperature=0.2, max_output_tokens=2048),
+                )
+                parsed = parse_llm_json(resp.text)
+                if parsed:
+                    return parsed, model
+                log.warning("unparseable reply from %s", model)
+                break
+            except Exception as exc:
+                log.warning("Gemini %s attempt %d failed: %s", model, attempt + 1, exc)
+                time.sleep(3 * (attempt + 1))
+    return None, "rules"
