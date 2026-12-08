@@ -7,6 +7,7 @@ import statistics
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .charts import render_price_chart
 from .collectors import collect_observations, ddg_text, fetch_page_price, store_name
@@ -197,13 +198,29 @@ def _clean_page_title(title: str, fallback: str) -> str:
     return cleaned if len(cleaned) >= 3 else fallback
 
 
+def _slug_from_url(url: str) -> str:
+    """Extract a readable product name from a descriptive URL path, or '' for short/opaque links."""
+    skip = {"d", "p", "dp", "prn", "prid", "x", "products", "product", "collections", "collection", "gp"}
+    for seg in urlparse(url).path.split("/"):
+        if seg.lower() in skip or "-" not in seg:
+            continue
+        cleaned = re.sub(r"[-_]+", " ", seg).strip()
+        if len(cleaned) >= 6 and any(c.isalpha() for c in cleaned):
+            return cleaned[:60].strip()
+    return ""
+
+
 def _track_one(conn, path, item, reply, kw) -> None:
     from .cli import process_product  # local import avoids circular dependency
 
     name, target, urls = item["name"], item["target"], item.get("urls", ())
     if not name and urls:
         _, page_title = kw["fetch_fn"](urls[0])
-        name = _clean_page_title(page_title, store_name(urls[0]) or "Tracked product")
+        name = _clean_page_title(page_title, "") or _slug_from_url(urls[0])
+        if not name:
+            reply("Couldn't read the product name from that link (site blocked or short link). "
+                  "Please send it with a name, e.g. 'Product Name https://amzn.in/d/... under 5000'.")
+            return
     if target is None:
         reply(f"Looking up the market price for {name}...")
         probe = collect_observations(Product(name, 0, f"{name} price India buy", tuple(urls)),

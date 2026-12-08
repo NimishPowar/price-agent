@@ -259,3 +259,16 @@ def test_pause_resume_digest_and_chart_commands(tmp_path):
 
     pa.handle_text(conn, config, "/chart 1", replies.append, **fakes)
     assert len(photos) == 1 and photos[0][0].exists()
+
+
+def test_blocked_short_link_does_not_save_domain_name(tmp_path):
+    conn = pa.connect(tmp_path / "t.db")
+    config = tmp_path / "products.json"
+    replies = []
+    pa.handle_text(
+        conn, config, "https://amzn.in/d/0dfmNLCg under 5000", replies.append,
+        search_fn=lambda q, max_results=8: [], fetch_fn=lambda u: (None, ""),
+        use_llm=False, dry_run=True, pause=0,
+    )
+    assert not config.exists()
+    assert "Couldn't read the product name" in replies[-1]

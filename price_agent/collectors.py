@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlparse
@@ -96,11 +97,18 @@ def extract_price_from_html(html: str) -> tuple[float | None, str]:
             if price:
                 return price, title
 
-    amazon = soup.select_one("span.a-price span.a-offscreen")
-    if amazon:
-        prices = extract_prices(amazon.get_text()) or [_to_float(amazon.get_text().replace("₹", ""))]
-        if prices and prices[0]:
-            return prices[0], title
+    for sel in (
+        "span.a-price span.a-offscreen",
+        "span.priceToPay span.a-offscreen",
+        "#corePriceDisplay_desktop_feature_div span.a-offscreen",
+        "span.a-price-whole",
+    ):
+        amazon = soup.select_one(sel)
+        if amazon:
+            txt = amazon.get_text()
+            prices = extract_prices(txt) or [_to_float(txt)]
+            if prices and prices[0]:
+                return prices[0], title
 
     node = soup.find(attrs={"itemprop": "price"})
     if node:
@@ -186,16 +194,22 @@ def name_matches(product_name: str, text: str, threshold: float = 0.6) -> bool:
 
 
 def ddg_text(query: str, max_results: int = 8, region: str = "in-en") -> list[dict]:
-    try:
+    for attempt in range(2):
         try:
-            from ddgs import DDGS  # current package name
-        except ImportError:
-            from duckduckgo_search import DDGS  # legacy name
-        with DDGS() as ddgs:
-            return list(ddgs.text(query, region=region, max_results=max_results))
-    except Exception as exc:  # search is best-effort; never crash the run
-        log.warning("search failed for %r: %s", query, exc)
-        return []
+            try:
+                from ddgs import DDGS  # current package name
+            except ImportError:
+                from duckduckgo_search import DDGS  # legacy name
+            with DDGS() as ddgs:
+                results = list(ddgs.text(query, region=region, max_results=max_results))
+            if results or attempt == 1:
+                return results
+        except Exception as exc:  # search is best-effort; never crash the run
+            if attempt == 1:
+                log.warning("search failed for %r: %s", query, exc)
+                return []
+        time.sleep(2)
+    return []
 
 
 @dataclass
@@ -213,6 +227,9 @@ def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_pa
         price, _ = fetch_fn(url)
         if price and plausible(price, product.target_price):
             observations.append(Observation(store_name(url), price, url, "page"))
+
+    if observations:  # direct URL(s) already gave a page-verified price; skip DDG to avoid rate limits
+        return observations
 
     page_fetches = 0
     for result in search_fn(product.query):
@@ -240,17 +257,28 @@ def pick_best(observations: list[Observation]) -> Observation | None:
     return min(pool, key=lambda o: o.price) if pool else None
 
 
-def get_event_context(product: Product, now: datetime, search_fn=ddg_text) -> str:
+def get_event_context(product: Product, now: datetime, search_fn=ddg_text,
+                      sale_cache: dict[str, list[str]] | None = None) -> str:
     """Upcoming sales + successor/launch chatter, trimmed to keep the prompt small."""
-    queries = [
-        f"upcoming sale India {now.strftime('%B %Y')} Amazon Great Indian Festival Flipkart Big Billion Days",
-        f"{product.name} successor new model launch India",
-    ]
-    lines = []
-    for q in queries:
-        for r in search_fn(q, max_results=4)[:4]:
+    sale_key = now.strftime("%Y-%m")
+    sale_q = f"upcoming sale India {now.strftime('%B %Y')} Amazon Great Indian Festival Flipkart Big Billion Days"
+    launch_q = f"{product.name} successor new model launch India"
+
+    def _fmt(results: list[dict]) -> list[str]:
+        out = []
+        for r in results[:4]:
             title = (r.get("title") or "").strip()
             body = (r.get("body") or "").strip().replace("\n", " ")[:180]
             if title:
-                lines.append(f"- {title}: {body}")
+                out.append(f"- {title}: {body}")
+        return out
+
+    if sale_cache is not None and sale_key in sale_cache:
+        sale_lines = sale_cache[sale_key]
+    else:
+        sale_lines = _fmt(search_fn(sale_q, max_results=4))
+        if sale_cache is not None:
+            sale_cache[sale_key] = sale_lines
+
+    lines = [*sale_lines, *_fmt(search_fn(launch_q, max_results=4))]
     return "\n".join(lines) if lines else "No event information found."

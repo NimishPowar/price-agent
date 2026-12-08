@@ -62,7 +62,8 @@ def _unverified_cooldown_allows(conn, product: str, now: datetime, hours: int = 
 
 
 def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
-                    search_fn=ddg_text, fetch_fn=fetch_page_price, now: datetime | None = None) -> dict:
+                    search_fn=ddg_text, fetch_fn=fetch_page_price, now: datetime | None = None,
+                    sale_cache: dict | None = None) -> dict:
     now = now or datetime.now()
     run_ts = now.isoformat(timespec="seconds")
     log.info("Checking %s (target ₹%s)", product.name, f"{product.target_price:,.0f}")
@@ -132,7 +133,7 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
 
     verdict, engine = None, "rules"
     if use_llm:
-        events = get_event_context(product, now, search_fn)
+        events = get_event_context(product, now, search_fn, sale_cache=sale_cache)
         prompt = build_prompt(product, best, stats, recent_verdicts(conn, product.name), events, now)
         verdict, engine = ask_gemini(prompt)
     if verdict is None:
@@ -161,10 +162,11 @@ def run_all(conn, products: list[Product], *, dry_run=False, use_llm=True, pause
             search_fn=ddg_text, fetch_fn=fetch_page_price) -> list[dict]:
     results = []
     active = [p for p in products if not p.paused]
+    sale_cache: dict = {}
     for index, product in enumerate(active):
         try:
             results.append(process_product(conn, product, dry_run=dry_run, use_llm=use_llm,
-                                           search_fn=search_fn, fetch_fn=fetch_fn))
+                                           search_fn=search_fn, fetch_fn=fetch_fn, sale_cache=sale_cache))
         except Exception:
             log.exception("Unhandled error while processing %s", product.name)
             results.append({"product": product.name, "price": None, "verdict": "WAIT", "alerted": False})

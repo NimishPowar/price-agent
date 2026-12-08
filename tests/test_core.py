@@ -335,3 +335,28 @@ def test_30_pct_drop_clears_on_stable_repeat_and_cooldown_not_blocking_buy(tmp_p
     )
     assert r2["verdict"] == "BUY NOW" and r2["alerted"] is True
     assert len(sent) == 2 and "BUY NOW" in sent[1]
+
+
+def test_direct_url_skips_ddg_and_sale_cache_reuses_query():
+    queries = []
+    prod = pa.Product("Rynox Cypher GT", 5000, urls=("https://www.amazon.in/dp/X",))
+    obs = pa.collect_observations(
+        prod,
+        search_fn=lambda q, max_results=8: queries.append(q) or [],
+        fetch_fn=lambda u: (4800.0, "Rynox Cypher GT"),
+    )
+    assert len(obs) == 1 and obs[0].price == 4800.0
+    assert queries == []
+
+    cache = {}
+    now = datetime(2026, 12, 8, 9, 0)
+    pa.get_event_context(prod, now, search_fn=lambda q, max_results=4: queries.append(q) or [], sale_cache=cache)
+    pa.get_event_context(prod, now, search_fn=lambda q, max_results=4: queries.append(q) or [], sale_cache=cache)
+    sale_queries = [q for q in queries if "upcoming sale India" in q]
+    assert len(sale_queries) == 1
+
+
+def test_amazon_price_to_pay_selector():
+    html = '<html><head><title>Jacket</title></head><body><span class="priceToPay"><span class="a-offscreen">₹5,347</span></span></body></html>'
+    price, title = pa.extract_price_from_html(html)
+    assert price == 5347.0 and title == "Jacket"
