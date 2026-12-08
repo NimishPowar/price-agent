@@ -22,11 +22,18 @@ def run_eval(db_path: Path, out_dir: Path) -> Path:
         "SELECT DISTINCT product, store FROM prices WHERE source='page' ORDER BY product, store"
     ).fetchall()
 
-    inject_counts = {"/10": [0, 0], "x1.3": [0, 0], "0": [0, 0], "cross_store": [0, 0]}
+    inject_counts = {
+        "/10": [0, 0],
+        "x1.3": [0, 0],
+        "0": [0, 0],
+        "-15%": [0, 0],
+        "-25%": [0, 0],
+        "-35%": [0, 0],
+        "cross_store": [0, 0],
+    }
     real_total = 0
-    genuine_drops_ge_25 = 0
-    genuine_drops_flagged = 0
     real_flagged = []
+    genuine_drops = []
 
     for pair in pairs:
         product, store = pair["product"], pair["store"]
@@ -36,43 +43,55 @@ def run_eval(db_path: Path, out_dir: Path) -> Path:
             (product, store),
         ).fetchall()
         hist: list[float] = []
+        prev_ts = ""
+        prev_was_up_suspect = False
+
         for r in rows:
             price = float(r["price"])
+            ts = r["run_ts"]
             others = [
                 float(x["price"])
                 for x in conn.execute(
                     "SELECT price FROM prices WHERE product=? AND run_ts=? AND store!=? AND source='page'",
-                    (product, r["run_ts"], store),
+                    (product, ts, store),
                 ).fetchall()
             ]
+            is_up_suspect = False
             if hist:
                 real_total += 1
-                if price <= hist[-1] * 0.75:
-                    genuine_drops_ge_25 += 1
                 res = detect_anomaly(price, hist, others)
                 if res["flag"]:
-                    real_flagged.append((product, store, r["run_ts"], price, res["direction"], res["reason"]))
-                    if price <= hist[-1] * 0.75:
-                        genuine_drops_flagged += 1
+                    real_flagged.append((product, store, ts, price, res["direction"], res["reason"]))
+                    is_up_suspect = res["direction"] == "up"
 
-                # Inject 4 synthetic errors at EVERY reading
+                if not prev_was_up_suspect and price <= hist[-1] * 0.75:
+                    genuine_drops.append((product, store, hist[-1], prev_ts, price, ts, bool(res["flag"])))
+
                 cases = {
                     "/10": (price / 10.0, hist, others),
                     "x1.3": (price * 1.3, hist, others),
                     "0": (0.0, hist, others),
+                    "-15%": (price * 0.85, hist, others),
+                    "-25%": (price * 0.75, hist, others),
+                    "-35%": (price * 0.65, hist, others),
                     "cross_store": (price, hist, [price * 2.0]),
                 }
                 for kind, (c, h, o) in cases.items():
                     inject_counts[kind][1] += 1
                     if detect_anomaly(c, h, o)["flag"]:
                         inject_counts[kind][0] += 1
+
             hist.append(price)
+            prev_ts = ts
+            prev_was_up_suspect = is_up_suspect
 
     conn.close()
     today = datetime.now().strftime("%Y-%m-%d")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"anomaly_{today}.md"
 
+    fp_rate = len(real_flagged) / max(1, real_total) * 100
+    drops_flagged = sum(1 for d in genuine_drops if d[6])
     lines = [
         f"# Anomaly Detection Evaluation ({today})",
         "",
@@ -92,11 +111,20 @@ def run_eval(db_path: Path, out_dir: Path) -> Path:
         "## Real Data Check",
         "",
         f"- Real per-store readings evaluated: **{real_total}**",
-        f"- Total real readings flagged: **{len(real_flagged)}** "
-        f"({len(real_flagged) / max(1, real_total) * 100:.1f}%)",
-        f"- Genuine drops >= 25% in real data: **{genuine_drops_ge_25}** (flagged: **{genuine_drops_flagged}**)",
+        f"- Real readings flagged (false-positive rate assuming clean baseline): "
+        f"**{len(real_flagged)}/{real_total} ({fp_rate:.1f}%)**",
+        f"- Genuine drops >= 25% (excluding drops after suspect spikes): "
+        f"**{len(genuine_drops)}** (flagged: **{drops_flagged}**)",
         "",
     ])
+    if genuine_drops:
+        lines.append("### Genuine Drops >= 25%")
+        lines.append("| Product | Store | Before | Date | After | Date | Flagged |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for prod, st, b_p, b_ts, a_p, a_ts, flg in genuine_drops:
+            lines.append(f"| {prod} | {st} | ₹{b_p:,.0f} | {b_ts} | ₹{a_p:,.0f} | {a_ts} | {flg} |")
+        lines.append("")
+
     if real_flagged:
         lines.append("### Flagged Real Readings")
         for prod, st, ts, pr, direction, reason in real_flagged:

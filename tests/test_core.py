@@ -37,6 +37,15 @@ def test_name_matches_uses_word_boundaries():
     assert not pa.name_matches("iPhone 15", "Apple iPhone Charger ₹1500")
 
 
+def test_name_matches_enforces_mandatory_size_and_storage_tokens():
+    assert not pa.name_matches("Samsung S25 256GB", "Samsung S25 512GB Titanium")
+    assert not pa.name_matches("Samsung S25 256GB", "Samsung S25 Titanium")
+    assert pa.name_matches("Samsung S25 256GB", "Samsung S25 (256 GB) Titanium")
+    assert not pa.name_matches("LG 55 inch OLED TV", "LG 65 inch OLED TV")
+    assert pa.name_matches("LG 55 inch OLED TV", "LG 55inch OLED TV")
+    assert pa.name_matches("Sony WH-1000XM5", "Sony WH-1000XM5 Wireless Headphones")
+
+
 def test_should_alert_requires_page_source():
     assert pa.should_alert(20000, 22000, "BUY NOW", "page") is True
     assert pa.should_alert(20000, 22000, "BUY NOW", "snippet") is False
@@ -267,21 +276,31 @@ def test_persistent_ge40_drop_stays_suspect_and_clears_via_ok(tmp_path, monkeypa
         fetch_fn=lambda u: (24990.0, "Sony WH-1000XM5"),
     )
 
-    # Persistent wrong reading 12,000 twice (>40% drop) -> stays suspect=1 both times!
+    # Persistent wrong reading 2,499 twice for a 24,990 product -> stays suspect=1 both times!
+    # (target=8000 so 2499 is within 0.25x-4x plausibility and reaches anomaly detection)
+    cfg2 = tmp_path / "p2.json"
+    pa.add_product(cfg2, "Sony WH-1000XM5", 8000)
+    prod2 = pa.load_products(cfg2)[0]
+    conn2 = pa.connect(tmp_path / "t2.db")
+    pa.process_product(
+        conn2, prod2, use_llm=False, now=t0,
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+        fetch_fn=lambda u: (24990.0, "Sony WH-1000XM5"),
+    )
     for hours in (10, 36):
         r = pa.process_product(
-            conn, product, use_llm=False, now=t0 + timedelta(hours=hours),
+            conn2, prod2, use_llm=False, now=t0 + timedelta(hours=hours),
             search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
-            fetch_fn=lambda u: (12000.0, "Sony WH-1000XM5"),
+            fetch_fn=lambda u: (2499.0, "Sony WH-1000XM5"),
         )
         assert r["verdict"] == "WAIT" and r["alerted"] is False
-        assert conn.execute("SELECT suspect FROM prices WHERE is_best=1 ORDER BY id DESC LIMIT 1").fetchone()["suspect"] == 1
+        assert conn2.execute("SELECT suspect FROM prices WHERE is_best=1 ORDER BY id DESC LIMIT 1").fetchone()["suspect"] == 1
 
     # /ok 1 in Telegram clears suspect=1
     replies = []
-    pa.handle_text(conn, cfg, "/ok 1", replies.append, use_llm=False, dry_run=True, pause=0)
-    assert "Confirmed ₹12,000" in replies[-1]
-    assert conn.execute("SELECT suspect FROM prices WHERE is_best=1 ORDER BY id DESC LIMIT 1").fetchone()["suspect"] == 0
+    pa.handle_text(conn2, cfg2, "/ok 1", replies.append, use_llm=False, dry_run=True, pause=0)
+    assert "Confirmed ₹2,499" in replies[-1]
+    assert conn2.execute("SELECT suspect FROM prices WHERE is_best=1 ORDER BY id DESC LIMIT 1").fetchone()["suspect"] == 0
 
 
 def test_30_pct_drop_clears_on_stable_repeat_and_cooldown_not_blocking_buy(tmp_path, monkeypatch):

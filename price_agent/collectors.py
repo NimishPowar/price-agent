@@ -162,7 +162,21 @@ def plausible(price: float, target: float | None) -> bool:
     return target * PLAUSIBLE_LOW <= price <= target * PLAUSIBLE_HIGH
 
 
+_SIZE_TOKEN_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(gb|tb|inch|inches)\b", re.IGNORECASE)
+
+
+def _size_tokens(text: str) -> set[tuple[str, str]]:
+    tokens = set()
+    for num, unit in _SIZE_TOKEN_RE.findall(text or ""):
+        u = "inch" if unit.lower().startswith("inch") else unit.lower()
+        tokens.add((num, u))
+    return tokens
+
+
 def name_matches(product_name: str, text: str, threshold: float = 0.6) -> bool:
+    required_sizes = _size_tokens(product_name)
+    if required_sizes and not required_sizes.issubset(_size_tokens(text)):
+        return False
     tokens = [t for t in re.findall(r"[a-z0-9]+", product_name.lower()) if len(t) > 1 or t.isdigit()]
     if not tokens:
         return True
