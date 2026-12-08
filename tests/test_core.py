@@ -360,3 +360,21 @@ def test_amazon_price_to_pay_selector():
     html = '<html><head><title>Jacket</title></head><body><span class="priceToPay"><span class="a-offscreen">₹5,347</span></span></body></html>'
     price, title = pa.extract_price_from_html(html)
     assert price == 5347.0 and title == "Jacket"
+
+
+def test_listing_pages_do_not_consume_page_fetch_budget():
+    fetched = []
+    results = [
+        {"href": "https://www.flipkart.com/q/samsung-s26", "title": "Samsung S26", "body": ""},
+        {"href": "https://www.vijaysales.com/sale/samsung-s26", "title": "Samsung S26", "body": ""},
+        {"href": "https://www.amazon.in/s?k=samsung+s26", "title": "Samsung S26", "body": ""},
+        {"href": "https://www.flipkart.com/samsung-s26/p/itm123", "title": "Samsung S26", "body": ""},
+    ]
+    prod = pa.Product("Samsung S26", 69000)
+    obs = pa.collect_observations(
+        prod,
+        search_fn=lambda q, max_results=8: results,
+        fetch_fn=lambda u: (fetched.append(u) or (68999.0, "Samsung S26")),
+    )
+    assert fetched == ["https://www.flipkart.com/samsung-s26/p/itm123"]
+    assert len(obs) == 1 and obs[0].price == 68999.0

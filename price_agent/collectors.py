@@ -220,6 +220,15 @@ class Observation:
     source: str  # "page" (parsed from retailer page) or "snippet" (from search result text)
 
 
+_LISTING_PATH_RE = re.compile(r"/(?:q|s|search|sale|collection|collections|sections|b)(?:/|\?|$)", re.IGNORECASE)
+
+
+def _is_listing_page(url: str) -> bool:
+    """True for retailer search/category/collection pages that rarely hold a single product price."""
+    p = urlparse(url)
+    return bool(_LISTING_PATH_RE.search(p.path or ""))
+
+
 def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_page_price) -> list[Observation]:
     observations: list[Observation] = []
 
@@ -239,7 +248,7 @@ def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_pa
         text = f"{result.get('title', '')} {result.get('body', '')}"
         if not name_matches(product.name, text):
             continue
-        if page_fetches < MAX_PAGE_FETCHES:
+        if not _is_listing_page(url) and page_fetches < MAX_PAGE_FETCHES:
             page_fetches += 1
             price, title = fetch_fn(url)
             if price and plausible(price, product.target_price) and name_matches(product.name, title or text):
