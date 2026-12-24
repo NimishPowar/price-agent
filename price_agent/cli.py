@@ -23,7 +23,14 @@ from .config import (
     remove_product,
     setup_logging,
 )
-from .decision import ask_gemini, build_prompt, compute_stats, detect_anomaly, rule_based_verdict
+from .decision import (
+    ask_gemini,
+    build_prompt,
+    compute_stats,
+    detect_anomaly,
+    recommend_buying_price,
+    rule_based_verdict,
+)
 from .notify import (
     cooldown_allows,
     format_alert,
@@ -63,7 +70,7 @@ def _unverified_cooldown_allows(conn, product: str, now: datetime, hours: int = 
 
 def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
                     search_fn=ddg_text, fetch_fn=fetch_page_price, now: datetime | None = None,
-                    sale_cache: dict | None = None) -> dict:
+                    sale_cache: dict | None = None, has_user_target: bool = True) -> dict:
     now = now or datetime.now()
     run_ts = now.isoformat(timespec="seconds")
     log.info("Checking %s (target ₹%s)", product.name, f"{product.target_price:,.0f}")
@@ -117,9 +124,10 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
                 is_unverified = True
 
     stats = compute_stats(best.price, history)
+    rec_price = recommend_buying_price(best.price, stats)
     save_observations(conn, run_ts, product.name, observations, best, suspect=suspect)
 
-    rules = rule_based_verdict(best.price, product.target_price, stats)
+    rules = rule_based_verdict(best.price, product.target_price if has_user_target else None, stats, rec_price)
     if is_unverified:
         log.warning("Unverified price for %s: ₹%s (%s)", product.name, f"{best.price:,.0f}", anomaly["reason"])
         verdict = {"verdict": "WAIT", "confidence": 0, "reason": f"Unverified price: {anomaly['reason']}",
@@ -129,12 +137,15 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
                    f"({anomaly['reason']}). Rechecking next run, or send /ok to confirm.")
         save_verdict(conn, run_ts, product, best.price, best.store, verdict, "anomaly", False,
                      rules_verdict=rules["verdict"])
-        return {"product": product.name, "price": best.price, "verdict": "WAIT", "alerted": False}
+        return {"product": product.name, "price": best.price, "verdict": "WAIT", "alerted": False,
+                "source": best.source, "store": best.store, "recommended_price": rec_price,
+                "reason": verdict["reason"], "stats": stats}
 
     verdict, engine = None, "rules"
     if use_llm:
         events = get_event_context(product, now, search_fn, sale_cache=sale_cache)
-        prompt = build_prompt(product, best, stats, recent_verdicts(conn, product.name), events, now)
+        prompt = build_prompt(product, best, stats, recent_verdicts(conn, product.name), events, now,
+                              recommended_price=rec_price, has_user_target=has_user_target)
         verdict, engine = ask_gemini(prompt)
     if verdict is None:
         verdict, engine = rules, "rules"
@@ -155,7 +166,9 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
                  rules_verdict=rules["verdict"])
     log.info("%s -> %s @ ₹%s (%s, %s) | %s", product.name, verdict["verdict"], f"{best.price:,.0f}",
              best.store, engine, verdict["reason"])
-    return {"product": product.name, "price": best.price, "verdict": verdict["verdict"], "alerted": alerted}
+    return {"product": product.name, "price": best.price, "verdict": verdict["verdict"], "alerted": alerted,
+            "source": best.source, "store": best.store, "recommended_price": rec_price,
+            "reason": verdict["reason"], "stats": stats}
 
 
 def run_all(conn, products: list[Product], *, dry_run=False, use_llm=True, pause: float = 4,

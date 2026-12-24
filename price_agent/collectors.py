@@ -138,24 +138,76 @@ def _save_debug_html(url: str, html: str, reason: str) -> None:
         pass
 
 
-def fetch_page_price(url: str) -> tuple[float | None, str]:
+def _rating_from_jsonld(node) -> float | None:
+    if isinstance(node, list):
+        for item in node:
+            found = _rating_from_jsonld(item)
+            if found:
+                return found
+    elif isinstance(node, dict):
+        agg = node.get("aggregateRating")
+        if isinstance(agg, dict) and "ratingValue" in agg:
+            try:
+                val = float(str(agg["ratingValue"]).strip())
+                if 0 < val <= 5:
+                    return round(val, 2)
+            except (TypeError, ValueError):
+                pass
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                found = _rating_from_jsonld(value)
+                if found:
+                    return found
+    return None
+
+
+def extract_rating_from_html(html: str) -> float | None:
+    """Extract customer rating (0-5) from JSON-LD or Amazon/Flipkart HTML selectors."""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(tag.string or tag.get_text() or "")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        rating = _rating_from_jsonld(data)
+        if rating:
+            return rating
+
+    for sel in ("#acrPopover span.a-icon-alt", "span.a-icon-alt", "div.XQDdHH", "span[id^='productRating']"):
+        node = soup.select_one(sel)
+        if node:
+            m = re.search(r"(\d(?:\.\d)?)", node.get_text(" ", strip=True))
+            if m:
+                val = float(m.group(1))
+                if 0 < val <= 5:
+                    return round(val, 2)
+    return None
+
+
+def fetch_page_details(url: str) -> tuple[float | None, str, float | None]:
+    """Fetch a retailer page and return (price, title, rating)."""
     try:
         resp = requests.get(url, headers=REQUEST_HEADERS, timeout=15)
     except requests.RequestException as exc:
         log.warning("fetch failed %s: %s", url, exc)
-        return None, ""
+        return None, "", None
     if resp.status_code != 200:
         log.warning("fetch %s -> HTTP %s", url, resp.status_code)
-        return None, ""
+        return None, "", None
     head = resp.text[:6000].lower()
     if "captcha" in head or "robot check" in head or "automated access" in head:
         log.warning("bot-check page for %s", url)
         _save_debug_html(url, resp.text, "botcheck")
-        return None, ""
+        return None, "", None
     price, title = extract_price_from_html(resp.text)
     if price is None:
         log.warning("no price selector matched for %s", url)
         _save_debug_html(url, resp.text, "noprice")
+    return price, title, extract_rating_from_html(resp.text)
+
+
+def fetch_page_price(url: str) -> tuple[float | None, str]:
+    price, title, _ = fetch_page_details(url)
     return price, title
 
 
@@ -218,6 +270,7 @@ class Observation:
     price: float
     url: str
     source: str  # "page" (parsed from retailer page) or "snippet" (from search result text)
+    rating: float | None = None
 
 
 _LISTING_PATH_RE = re.compile(r"/(?:q|s|search|sale|collection|collections|sections|b)(?:/|\?|$)", re.IGNORECASE)
@@ -229,13 +282,19 @@ def _is_listing_page(url: str) -> bool:
     return bool(_LISTING_PATH_RE.search(p.path or ""))
 
 
+def _unpack_fetch(res) -> tuple[float | None, str, float | None]:
+    if len(res) == 3:
+        return res[0], res[1], res[2]
+    return res[0], res[1], None
+
+
 def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_page_price) -> list[Observation]:
     observations: list[Observation] = []
 
     for url in product.urls:  # URLs you supplied are trusted: no name matching
-        price, _ = fetch_fn(url)
+        price, _, rating = _unpack_fetch(fetch_fn(url))
         if price and plausible(price, product.target_price):
-            observations.append(Observation(store_name(url), price, url, "page"))
+            observations.append(Observation(store_name(url), price, url, "page", rating))
 
     if observations:  # direct URL(s) already gave a page-verified price; skip DDG to avoid rate limits
         return observations
@@ -250,9 +309,9 @@ def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_pa
             continue
         if not _is_listing_page(url) and page_fetches < MAX_PAGE_FETCHES:
             page_fetches += 1
-            price, title = fetch_fn(url)
+            price, title, rating = _unpack_fetch(fetch_fn(url))
             if price and plausible(price, product.target_price) and name_matches(product.name, title or text):
-                observations.append(Observation(store_name(url), price, url, "page"))
+                observations.append(Observation(store_name(url), price, url, "page", rating))
                 continue
         snippet_prices = [p for p in extract_prices(text) if plausible(p, product.target_price)]
         if snippet_prices:

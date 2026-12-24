@@ -7,6 +7,8 @@ from .collectors import (
     ddg_text,
     extract_price_from_html,
     extract_prices,
+    extract_rating_from_html,
+    fetch_page_details,
     fetch_page_price,
     get_event_context,
     is_retailer,
@@ -45,7 +47,17 @@ from .config import (
     set_product_paused,
     setup_logging,
 )
-from .decision import ask_gemini, build_prompt, compute_stats, detect_anomaly, parse_llm_json, rule_based_verdict
+from .decision import (
+    ask_gemini,
+    ask_gemini_json,
+    build_prompt,
+    compute_stats,
+    detect_anomaly,
+    parse_llm_json,
+    recommend_buying_price,
+    rule_based_verdict,
+)
+from .similar import find_similar_alternatives, format_similar_section
 from .notify import (
     cooldown_allows,
     format_alert,
@@ -106,7 +118,7 @@ __all__ = [
     "maybe_send_weekly_digest", "meta_get", "meta_set", "name_matches", "notify", "parse_command",
     "parse_llm_json", "parse_product_line", "parse_target", "pick_best", "plausible", "poll_inbox",
     "process_product", "product_history_text", "product_list_text", "recent_verdicts",
-    "remove_product", "render_price_chart", "rule_based_verdict", "run_all", "save_observations",
+    "recommend_buying_price", "remove_product", "render_price_chart", "rule_based_verdict", "run_all", "save_observations",
     "save_verdict", "send_whatsapp", "set_product_paused", "setup_logging", "should_alert",
     "show_history", "split_name_and_price", "store_health_stats", "store_history_prices", "store_name",
     "sync_telegram_commands", "telegram_setup", "tg_call", "tg_get_updates", "tg_send",

@@ -57,22 +57,36 @@ def compute_stats(current: float, history: list[float]) -> dict:
     }
 
 
-def rule_based_verdict(price: float, target: float, stats: dict) -> dict:
-    if price <= target:
-        reason = f"Price is at or below your target of ₹{target:,.0f}."
+def recommend_buying_price(current: float, stats: dict) -> float:
+    """Deterministically compute a recommended buying price in Python."""
+    if stats.get("n", 0) >= 3:
+        raw = min(stats["low"] * 1.03, stats["median"] * 0.90, current)
+    else:
+        raw = current * 0.90
+    step = 100 if raw >= 1000 else 10
+    return float(max(step, round(raw / step) * step))
+
+
+def rule_based_verdict(price: float, target: float | None, stats: dict,
+                       recommended_price: float | None = None) -> dict:
+    ref = recommended_price if (not target or target <= 0) else target
+    label = "recommended buying price" if (not target or target <= 0) else "your target"
+    if ref and price <= ref:
+        reason = f"Price is at or below {label} of ₹{ref:,.0f}."
         if stats.get("n", 0) >= 5 and price <= stats["low"] * 1.05:
             reason += " It is also within 5% of the recorded low."
         return {"verdict": "BUY NOW", "confidence": 60, "reason": reason, "next_sale": "unknown"}
-    gap = (price - target) / target * 100
+    gap = ((price - ref) / ref * 100) if ref else 0
     return {
         "verdict": "WAIT",
         "confidence": 60,
-        "reason": f"Price is {gap:.0f}% above your target of ₹{target:,.0f}.",
+        "reason": f"Price is {gap:.0f}% above {label} of ₹{ref:,.0f}.",
         "next_sale": "unknown",
     }
 
 
-def build_prompt(product: Product, best, stats: dict, past: list, events: str, now: datetime) -> str:
+def build_prompt(product: Product, best, stats: dict, past: list, events: str, now: datetime,
+                 recommended_price: float | None = None, has_user_target: bool = True) -> str:
     if stats["n"]:
         stat_text = (
             f"history points: {stats['n']}; lowest ₹{stats['low']:,.0f}; highest ₹{stats['high']:,.0f}; "
@@ -86,12 +100,15 @@ def build_prompt(product: Product, best, stats: dict, past: list, events: str, n
         + (f"₹{r['current_price']:,.0f}" if r["current_price"] is not None else "no price")
         for r in past
     ) or "none"
+    rec = recommended_price or recommend_buying_price(best.price, stats)
+    target_line = f"₹{product.target_price:,.0f}" if (has_user_target and product.target_price > 0) else "not provided"
     return f"""You are a careful Indian-market shopping advisor. Decide BUY NOW or WAIT.
 Use ONLY the evidence below. Do not invent sale dates or prices. If evidence is thin, say so and lean WAIT.
 
 Today: {now.strftime('%d %B %Y')}
 Product: {product.name}
-User target price: ₹{product.target_price:,.0f}
+User target price: {target_line}
+Agent recommended buying price: ₹{rec:,.0f}
 Current best price: ₹{best.price:,.0f} at {best.store} (source: {best.source})
 Price statistics: {stat_text}
 Previous verdicts:
@@ -100,15 +117,15 @@ Web results about upcoming sales / successor launches:
 {events}
 
 Rules:
-- BUY NOW if price is at/below target and no clearly better deal is likely within ~14 days.
-- WAIT if price is above target, or a major sale/successor launch within ~14 days is likely to cut the price.
+- BUY NOW if price is at/below the target (or recommended price if no target) and no clearly better deal is likely within ~14 days.
+- WAIT if price is above target/recommended price, or a major sale/successor launch within ~14 days is likely to cut the price.
 - Keep "reason" under 40 words.
 
 Reply with JSON only:
 {{"verdict": "BUY NOW" or "WAIT", "confidence": 0-100, "reason": "...", "next_sale": "name/date or unknown"}}"""
 
 
-def parse_llm_json(text: str) -> dict | None:
+def _extract_json_dict(text: str) -> dict | None:
     if not text:
         return None
     cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
@@ -122,7 +139,12 @@ def parse_llm_json(text: str) -> dict | None:
             data = json.loads(match.group(0))
         except json.JSONDecodeError:
             return None
-    if not isinstance(data, dict):
+    return data if isinstance(data, dict) else None
+
+
+def parse_llm_json(text: str) -> dict | None:
+    data = _extract_json_dict(text)
+    if not data:
         return None
     verdict = str(data.get("verdict", "")).strip().upper()
     if verdict in ("BUY", "BUY NOW"):
@@ -143,16 +165,17 @@ def parse_llm_json(text: str) -> dict | None:
     }
 
 
-def ask_gemini(prompt: str) -> tuple[dict | None, str]:
+def ask_gemini_json(prompt: str) -> tuple[dict | None, str]:
+    """Call Gemini with JSON response mode and return (parsed_dict, model_name)."""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
-        log.info("GEMINI_API_KEY not set; using rule-based verdict")
+        log.info("GEMINI_API_KEY not set; skipping Gemini call")
         return None, "rules"
     try:
         from google import genai
         from google.genai import types
     except ImportError:
-        log.warning("google-genai not installed; using rule-based verdict")
+        log.warning("google-genai not installed; skipping Gemini call")
         return None, "rules"
 
     client = genai.Client(api_key=api_key)
@@ -166,7 +189,7 @@ def ask_gemini(prompt: str) -> tuple[dict | None, str]:
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json", temperature=0.2, max_output_tokens=2048),
                 )
-                parsed = parse_llm_json(resp.text)
+                parsed = _extract_json_dict(resp.text)
                 if parsed:
                     return parsed, model
                 log.warning("unparseable reply from %s", model)
@@ -175,3 +198,11 @@ def ask_gemini(prompt: str) -> tuple[dict | None, str]:
                 log.warning("Gemini %s attempt %d failed: %s", model, attempt + 1, exc)
                 time.sleep(3 * (attempt + 1))
     return None, "rules"
+
+
+def ask_gemini(prompt: str) -> tuple[dict | None, str]:
+    raw, model = ask_gemini_json(prompt)
+    if not raw:
+        return None, "rules"
+    parsed = parse_llm_json(json.dumps(raw))
+    return (parsed, model) if parsed else (None, "rules")

@@ -272,3 +272,29 @@ def test_blocked_short_link_does_not_save_domain_name(tmp_path):
     )
     assert not config.exists()
     assert "Couldn't read the product name" in replies[-1]
+
+
+def test_comma_input_variants_and_similar_flow(tmp_path):
+    assert pa.parse_command("Sony WH-1000XM5")["items"] == [{"name": "Sony WH-1000XM5", "target": None}]
+    assert pa.parse_command("Sony WH-1000XM5, 22000")["items"] == [{"name": "Sony WH-1000XM5", "target": 22000}]
+    assert pa.parse_command("Sony WH-1000XM5, similar")["items"] == [
+        {"name": "Sony WH-1000XM5", "target": None, "similar": True}
+    ]
+    assert pa.parse_command("Sony WH-1000XM5, 22000, similar")["items"] == [
+        {"name": "Sony WH-1000XM5", "target": 22000, "similar": True}
+    ]
+
+    conn = pa.connect(tmp_path / "t.db")
+    config = tmp_path / "products.json"
+    replies = []
+    pa.handle_text(
+        conn, config, "Sony WH-1000XM5, 22000, similar", replies.append,
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X",
+                                             "title": "Sony WH-1000XM5", "body": "₹24,990"}],
+        fetch_fn=lambda u: (24990.0, "Sony WH-1000XM5", 4.5),
+        use_llm=False, dry_run=True, pause=0,
+    )
+    joined = "\n".join(replies)
+    assert "Recommended buy price: ₹22,500" in joined
+    assert "Your target (₹22,000)" in joined
+    assert "Retaining Sony WH-1000XM5" in joined

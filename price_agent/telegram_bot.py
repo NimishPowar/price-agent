@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .charts import render_price_chart
-from .collectors import collect_observations, ddg_text, fetch_page_price, store_name
+from .collectors import collect_observations, ddg_text, fetch_page_details, store_name
 from .config import (
     DEBUG_DIR,
     Product,
@@ -24,14 +24,17 @@ from .config import (
     remove_product,
     set_product_paused,
 )
+from .decision import ask_gemini_json, recommend_buying_price
 from .notify import sync_telegram_commands, tg_call, tg_get_updates, tg_send, tg_send_photo
+from .similar import find_similar_alternatives, format_similar_section
 from .storage import confirm_latest_suspect, history_prices, history_rows, meta_get, meta_set, store_health_stats
 
 HELP_TEXT = (
     "Tell me what to track:\n"
-    "• Sony WH-1000XM5 under 22000\n"
-    "• I'm looking for iPhone 15 below 60k\n"
-    "• Just a name or link, and I'll set the target 10% below market price\n"
+    "• Sony WH-1000XM5\n"
+    "• Sony WH-1000XM5, 22000\n"
+    "• Sony WH-1000XM5, similar\n"
+    "• Sony WH-1000XM5, 22000, similar\n"
     "• Several products: send one per line\n\n"
     "/list - what I'm tracking\n"
     "/target 2 20000 - change the target of item 2\n"
@@ -79,6 +82,44 @@ def split_name_and_price(text: str, strict: bool = True) -> tuple[str, float | N
     return clean(s[: match.start()]), value
 
 
+def _parse_track_line(line: str) -> dict | None:
+    line = TRACK_PREFIX.sub("", line, count=1).strip()
+    if not line:
+        return None
+    urls = re.findall(r"https?://\S+", line)
+    cleaned = re.sub(r"https?://\S+", "", line).strip()
+    similar = False
+    target = None
+
+    if "," in cleaned:
+        name_parts = []
+        for seg in (p.strip() for p in cleaned.split(",")):
+            if not seg:
+                continue
+            if seg.lower() == "similar":
+                similar = True
+                continue
+            part_name, part_price = split_name_and_price(seg, strict=False)
+            if part_price is not None and not part_name:
+                target = part_price
+                continue
+            name_parts.append(seg)
+        name = ", ".join(name_parts).strip()
+        if target is None and name:
+            name, target = split_name_and_price(name)
+    else:
+        name, target = split_name_and_price(cleaned)
+
+    if len(name) < 3 and not urls:
+        return None
+    entry = {"name": name, "target": target}
+    if urls:
+        entry["urls"] = urls
+    if similar:
+        entry["similar"] = True
+    return entry
+
+
 def parse_command(text: str) -> dict:
     s = (text or "").strip()
     if not s:
@@ -113,16 +154,8 @@ def parse_command(text: str) -> dict:
 
     items = []
     for line in s.splitlines():
-        line = TRACK_PREFIX.sub("", line, count=1).strip()
-        if not line:
-            continue
-        urls = re.findall(r"https?://\S+", line)
-        cleaned = re.sub(r"https?://\S+", "", line).strip()
-        name, price = split_name_and_price(cleaned)
-        if len(name) >= 3 or urls:
-            entry = {"name": name, "target": price}
-            if urls:
-                entry["urls"] = urls
+        entry = _parse_track_line(line)
+        if entry:
             items.append(entry)
     return {"cmd": "track", "items": items}
 
@@ -210,12 +243,27 @@ def _slug_from_url(url: str) -> str:
     return ""
 
 
+def _format_decision_reply(name: str, outcome: dict, user_target: float | None) -> str:
+    src_label = "page-verified" if outcome.get("source") == "page" else "search snippet estimate"
+    lines = [
+        f"First check: ₹{outcome['price']:,.0f} ({outcome.get('store')}, {src_label}) -> {outcome['verdict']}.",
+        f"Recommended buy price: ₹{outcome['recommended_price']:,.0f}",
+    ]
+    if user_target is not None:
+        status = "at/below your target" if outcome["price"] <= user_target else "above your target"
+        lines.append(f"Your target (₹{user_target:,.0f}): current price is {status}.")
+    if outcome.get("reason"):
+        lines.append(f"Reasoning: {outcome['reason']}")
+    return "\n".join(lines)
+
+
 def _track_one(conn, path, item, reply, kw) -> None:
     from .cli import process_product  # local import avoids circular dependency
 
     name, target, urls = item["name"], item["target"], item.get("urls", ())
+    has_user_target = target is not None
     if not name and urls:
-        _, page_title = kw["fetch_fn"](urls[0])
+        _, page_title = kw["fetch_fn"](urls[0])[:2]
         name = _clean_page_title(page_title, "") or _slug_from_url(urls[0])
         if not name:
             reply("Couldn't read the product name from that link (site blocked or short link). "
@@ -229,7 +277,9 @@ def _track_one(conn, path, item, reply, kw) -> None:
         if market is None:
             reply(f"I couldn't find prices for '{name}'. Send it with a target, e.g. '{name} under 20000'.")
             return
-        target = float(round(market * 0.9 / 100) * 100)
+        hist = history_prices(conn, name)
+        stats = {"n": len(hist), "low": min(hist), "median": statistics.median(hist)} if hist else {"n": 0}
+        target = recommend_buying_price(market, stats)
         reply(f"Market price is about ₹{market:,.0f}, so I set your target 10% lower at ₹{target:,.0f}. "
               "Change it any time with /target.")
     result = add_product(path, name, target, urls)
@@ -238,15 +288,25 @@ def _track_one(conn, path, item, reply, kw) -> None:
     if product is None:
         return
     outcome = process_product(conn, product, dry_run=kw["dry_run"], use_llm=kw["use_llm"],
-                              search_fn=kw["search_fn"], fetch_fn=kw["fetch_fn"])
+                              search_fn=kw["search_fn"], fetch_fn=kw["fetch_fn"],
+                              has_user_target=has_user_target)
     if outcome["price"] is None:
         reply("I couldn't read a price yet. I'll keep trying on the scheduled runs. "
               "Adding a direct product link usually fixes this.")
-    elif not outcome["alerted"]:
-        reply(f"First check: ₹{outcome['price']:,.0f} -> {outcome['verdict']}.")
+        return
+    if not outcome["alerted"]:
+        reply(_format_decision_reply(product.name, outcome, target if has_user_target else None))
+    if item.get("similar"):
+        reply(f"Finding comparable cheaper alternatives to {product.name}...")
+        llm_fn = ask_gemini_json if kw["use_llm"] else (lambda p: (None, "rules"))
+        sim = find_similar_alternatives(
+            product.name, outcome["price"],
+            search_fn=kw["search_fn"], fetch_details_fn=kw["fetch_fn"], llm_fn=llm_fn,
+        )
+        reply(format_similar_section(sim, product.name))
 
 
-def handle_text(conn, config_path: Path, text: str, reply, *, search_fn=ddg_text, fetch_fn=fetch_page_price,
+def handle_text(conn, config_path: Path, text: str, reply, *, search_fn=ddg_text, fetch_fn=fetch_page_details,
                 use_llm=True, dry_run=False, pause: float = 2, send_photo=tg_send_photo) -> None:
     from .cli import run_all  # local import avoids circular dependency
 

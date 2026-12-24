@@ -378,3 +378,66 @@ def test_listing_pages_do_not_consume_page_fetch_budget():
     )
     assert fetched == ["https://www.flipkart.com/samsung-s26/p/itm123"]
     assert len(obs) == 1 and obs[0].price == 68999.0
+
+
+def test_supported_retailers_and_rating_extraction():
+    assert pa.is_retailer("https://www.amazon.in/dp/X")
+    assert pa.is_retailer("https://www.flipkart.com/p/Y")
+    assert pa.is_retailer("https://blinkit.com/prn/x/prid/1")
+    assert not pa.is_retailer("https://www.croma.com/p/1")
+    assert not pa.is_retailer("https://www.reliancedigital.in/p/1")
+
+    html_ld = '<script type="application/ld+json">{"@type":"Product","aggregateRating":{"ratingValue":"4.4"}}</script>'
+    assert pa.extract_rating_from_html(html_ld) == 4.4
+    html_amz = '<span id="acrPopover"><span class="a-icon-alt">4.2 out of 5 stars</span></span>'
+    assert pa.extract_rating_from_html(html_amz) == 4.2
+
+
+def test_recommend_buying_price_and_similar_filtering():
+    assert pa.recommend_buying_price(25000, {"n": 0}) == 22500.0
+    assert pa.recommend_buying_price(25000, {"n": 5, "low": 22000, "median": 26000}) == 22700.0
+
+    def fake_llm(prompt):
+        if "propose up to 5" in prompt.lower():
+            return ({
+                "category": "ANC Headphones",
+                "specs": ["ANC", "Battery", "Codec"],
+                "candidates": ["Cheaper Good", "Low Rated", "Too Expensive", "Snippet Only"],
+            }, "gemini-test")
+        return ({"ranked": [{"name": "Cheaper Good", "comparison": "Great ANC, 32% cheaper"}]}, "gemini-test")
+
+    def fake_search(q, max_results=8):
+        if "Cheaper Good" in q:
+            return [{"href": "https://www.amazon.in/dp/A", "title": "Cheaper Good", "body": ""}]
+        if "Low Rated" in q:
+            return [{"href": "https://www.amazon.in/dp/B", "title": "Low Rated", "body": ""}]
+        if "Too Expensive" in q:
+            return [{"href": "https://www.flipkart.com/p/C", "title": "Too Expensive", "body": ""}]
+        if "Snippet Only" in q:
+            return [{"href": "https://www.flipkart.com/q/D", "title": "Snippet Only", "body": "₹12,000"}]
+        return []
+
+    def fake_fetch(url):
+        if url.endswith("/A"):
+            return (17000.0, "Cheaper Good", 4.3)
+        if url.endswith("/B"):
+            return (16000.0, "Low Rated", 3.2)   # <= 3.5 -> rejected
+        if url.endswith("/C"):
+            return (28000.0, "Too Expensive", 4.6)  # >= 25000 -> rejected
+        return (None, "", None)
+
+    res = pa.find_similar_alternatives(
+        "Sony WH-1000XM5", 25000.0,
+        search_fn=fake_search, fetch_details_fn=fake_fetch, llm_fn=fake_llm,
+    )
+    assert res["fallback_to_original"] is False
+    assert [a["name"] for a in res["alternatives"]] == ["Cheaper Good"]
+    assert res["alternatives"][0]["rating"] == 4.3
+
+    # When no alternatives qualify -> fallback_to_original is True
+    res_empty = pa.find_similar_alternatives(
+        "Sony WH-1000XM5", 10000.0,
+        search_fn=fake_search, fetch_details_fn=fake_fetch, llm_fn=fake_llm,
+    )
+    assert res_empty["fallback_to_original"] is True
+    assert "Retaining Sony WH-1000XM5" in pa.format_similar_section(res_empty, "Sony WH-1000XM5")
