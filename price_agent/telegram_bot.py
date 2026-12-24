@@ -51,9 +51,9 @@ MAX_ITEMS_PER_MESSAGE = 8
 UNIT_MULTIPLIER = {"k": 1_000, "thousand": 1_000, "lakh": 100_000, "lakhs": 100_000, "lac": 100_000, "lacs": 100_000}
 
 PRICE_TAIL = re.compile(
-    r"(?P<kw>\b(?:under|below|within|upto|up\s+to|less\s+than|max|maximum|around|budget|at|for)\b|<=?)?"
+    r"(?:^|\s+)(?P<kw>(?:under|below|within|upto|up\s+to|less\s+than|max|maximum|around|budget|at|for)\b|<=?)?"
     r"\s*(?P<cur>₹|rs\.?|inr)?\s*"
-    r"(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>k|thousand|lakhs?|lacs?)?\s*$",
+    r"(?P<num>-?\d[\d,]*(?:\.\d+)?)\s*(?P<unit>k|thousand|lakhs?|lacs?)?\s*$",
     re.IGNORECASE,
 )
 TRACK_PREFIX = re.compile(
@@ -71,7 +71,10 @@ def split_name_and_price(text: str, strict: bool = True) -> tuple[str, float | N
     match = PRICE_TAIL.search(s)
     if not match:
         return clean(s), None
-    number = _to_float(match.group("num"))
+    raw_num = match.group("num")
+    if raw_num.startswith("-"):
+        raise ValueError("negative target price")
+    number = _to_float(raw_num)
     unit = (match.group("unit") or "").lower()
     if number is None:
         return clean(s), None
@@ -92,26 +95,35 @@ def _parse_track_line(line: str) -> dict | None:
     target = None
 
     if "," in cleaned:
-        name_parts = []
-        for seg in (p.strip() for p in cleaned.split(",")):
-            if not seg:
-                continue
+        parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+        if not parts:
+            return None
+        name = parts[0]
+        for seg in parts[1:]:
             if seg.lower() == "similar":
                 similar = True
                 continue
-            part_name, part_price = split_name_and_price(seg, strict=False)
+            try:
+                part_name, part_price = split_name_and_price(seg, strict=False)
+            except ValueError as exc:
+                return {"error": str(exc)}
             if part_price is not None and not part_name:
                 target = part_price
-                continue
-            name_parts.append(seg)
-        name = ", ".join(name_parts).strip()
+            else:
+                return {"error": f"invalid parameter: {seg!r}"}
         if target is None and name:
-            name, target = split_name_and_price(name)
+            try:
+                name, target = split_name_and_price(name)
+            except ValueError as exc:
+                return {"error": str(exc)}
     else:
-        name, target = split_name_and_price(cleaned)
+        try:
+            name, target = split_name_and_price(cleaned)
+        except ValueError as exc:
+            return {"error": str(exc)}
 
-    if len(name) < 3 and not urls:
-        return None
+    if (len(name) < 3 or not any(c.isalpha() for c in name)) and not urls:
+        return {"error": f"invalid product name: {line!r}"}
     entry = {"name": name, "target": target}
     if urls:
         entry["urls"] = urls
@@ -194,8 +206,9 @@ def product_list_text(conn, path: Path) -> str:
             (item["name"],),
         ).fetchone()
         last = f", now ₹{row['price']:,.0f} ({row['store']})" if row else ", no price yet"
+        tgt = f"target ₹{item['target_price']:,.0f}" if item.get("target_price") else "no target"
         paused = " [paused]" if item.get("paused") else ""
-        lines.append(f"{i}. {item['name']} - target ₹{item['target_price']:,.0f}{last}{paused}")
+        lines.append(f"{i}. {item['name']} - {tgt}{last}{paused}")
     return "\n".join(lines)
 
 
@@ -208,8 +221,9 @@ def digest_text(conn, path: Path, days: int = 7, now: datetime | None = None) ->
         prices = history_prices(conn, item["name"], days=30, now=now)
         last = f"₹{prices[-1]:,.0f}" if prices else "no price"
         low = f"30d low ₹{min(prices):,.0f}" if prices else "no history"
+        tgt = f"target ₹{item['target_price']:,.0f}" if item.get("target_price") else "no target"
         paused = " [paused]" if item.get("paused") else ""
-        lines.append(f"{i}. {item['name']}: {last} (target ₹{item['target_price']:,.0f}, {low}){paused}")
+        lines.append(f"{i}. {item['name']}: {last} ({tgt}, {low}){paused}")
 
     stores, failed = store_health_stats(conn, days=days, now=now)
     if stores or failed:
@@ -269,27 +283,23 @@ def _track_one(conn, path, item, reply, kw) -> None:
             reply("Couldn't read the product name from that link (site blocked or short link). "
                   "Please send it with a name, e.g. 'Product Name https://amzn.in/d/... under 5000'.")
             return
-    if target is None:
-        reply(f"Looking up the market price for {name}...")
-        probe = collect_observations(Product(name, 0, f"{name} price India buy", tuple(urls)),
-                                     kw["search_fn"], kw["fetch_fn"])
-        market = estimate_market_price(probe)
-        if market is None:
-            reply(f"I couldn't find prices for '{name}'. Send it with a target, e.g. '{name} under 20000'.")
-            return
-        hist = history_prices(conn, name)
-        stats = {"n": len(hist), "low": min(hist), "median": statistics.median(hist)} if hist else {"n": 0}
-        target = recommend_buying_price(market, stats)
-        reply(f"Market price is about ₹{market:,.0f}, so I set your target 10% lower at ₹{target:,.0f}. "
-              "Change it any time with /target.")
+
+    # Discover market prices ONLY ONCE and reuse observations for storage & decision
+    probe = collect_observations(Product(name, None, f"{name} price India buy", tuple(urls)),
+                                 kw["search_fn"], kw["fetch_fn"])
+    if not probe:
+        reply(f"I couldn't find prices for '{name}'. Send a direct link or try again later.")
+        return
+
     result = add_product(path, name, target, urls)
-    reply(f"{result.capitalize()}: {name} (target ₹{target:,.0f}). Checking now...")
+    tgt_label = f"target ₹{target:,.0f}" if target is not None else "no user target"
+    reply(f"{result.capitalize()}: {name} ({tgt_label}). Evaluating...")
     product = next((p for p in load_products(path) if p.name.lower() == name.lower()), None)
     if product is None:
         return
     outcome = process_product(conn, product, dry_run=kw["dry_run"], use_llm=kw["use_llm"],
                               search_fn=kw["search_fn"], fetch_fn=kw["fetch_fn"],
-                              has_user_target=has_user_target)
+                              has_user_target=has_user_target, observations=probe)
     if outcome["price"] is None:
         reply("I couldn't read a price yet. I'll keep trying on the scheduled runs. "
               "Adding a direct product link usually fixes this.")
@@ -343,9 +353,12 @@ def handle_text(conn, config_path: Path, text: str, reply, *, search_fn=ddg_text
             reply(f"Confirmed ₹{confirmed:,.0f} for {name}." if confirmed is not None
                   else f"No unverified price pending for {name}.")
     elif kind == "target":
-        ident, price = split_name_and_price(cmd["arg"], strict=False)
+        try:
+            ident, price = split_name_and_price(cmd["arg"], strict=False)
+        except ValueError:
+            price = None
         if price is None:
-            reply("Use: /target 2 20000 (item number or name, then the price).")
+            reply("Use: /target 2 20000 (item number or name, then a positive price).")
             return
         name, error = find_in_config(config_path, ident)
         if error:
@@ -401,6 +414,9 @@ def handle_text(conn, config_path: Path, text: str, reply, *, search_fn=ddg_text
         if len(items) > MAX_ITEMS_PER_MESSAGE:
             reply(f"I'll handle the first {MAX_ITEMS_PER_MESSAGE} now. Send the rest in another message.")
         for item in items[:MAX_ITEMS_PER_MESSAGE]:
+            if "error" in item:
+                reply(f"Invalid input ({item['error']}). Use: 'Product Name' or 'Product Name, 22000'.")
+                continue
             try:
                 _track_one(conn, config_path, item, reply, kw)
             except Exception:

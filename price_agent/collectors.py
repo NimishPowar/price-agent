@@ -184,25 +184,51 @@ def extract_rating_from_html(html: str) -> float | None:
     return None
 
 
-def fetch_page_details(url: str) -> tuple[float | None, str, float | None]:
-    """Fetch a retailer page and return (price, title, rating)."""
-    try:
-        resp = requests.get(url, headers=REQUEST_HEADERS, timeout=15)
-    except requests.RequestException as exc:
-        log.warning("fetch failed %s: %s", url, exc)
-        return None, "", None
-    if resp.status_code != 200:
-        log.warning("fetch %s -> HTTP %s", url, resp.status_code)
+def fetch_page_details(url: str, metrics: dict | None = None) -> tuple[float | None, str, float | None]:
+    """Fetch a retailer page with bounded timeout/retry and return (price, title, rating)."""
+    resp = None
+    last_err = ""
+    for attempt in range(2):
+        try:
+            resp = requests.get(url, headers=REQUEST_HEADERS, timeout=12)
+            break
+        except requests.RequestException as exc:
+            last_err = type(exc).__name__
+            if attempt == 0:
+                if metrics is not None:
+                    metrics["retries"] += 1
+                time.sleep(1)
+            else:
+                log.warning("fetch failed %s: %s", url, exc)
+                if metrics is not None:
+                    metrics["errors"] += 1
+                    metrics["attempts"].append({"retailer": store_name(url), "url": url,
+                                               "price": "", "status": "error", "reason": last_err})
+                return None, "", None
+    if resp is None or resp.status_code != 200:
+        code = resp.status_code if resp is not None else "none"
+        log.warning("fetch %s -> HTTP %s", url, code)
+        if metrics is not None:
+            metrics["errors"] += 1
+            metrics["attempts"].append({"retailer": store_name(url), "url": url,
+                                       "price": "", "status": f"http_{code}", "reason": f"HTTP {code}"})
         return None, "", None
     head = resp.text[:6000].lower()
     if "captcha" in head or "robot check" in head or "automated access" in head:
         log.warning("bot-check page for %s", url)
         _save_debug_html(url, resp.text, "botcheck")
+        if metrics is not None:
+            metrics["errors"] += 1
+            metrics["attempts"].append({"retailer": store_name(url), "url": url,
+                                       "price": "", "status": "botcheck", "reason": "bot-check/captcha"})
         return None, "", None
     price, title = extract_price_from_html(resp.text)
     if price is None:
         log.warning("no price selector matched for %s", url)
         _save_debug_html(url, resp.text, "noprice")
+        if metrics is not None:
+            metrics["attempts"].append({"retailer": store_name(url), "url": url,
+                                       "price": "", "status": "noprice", "reason": "no price selector matched"})
     return price, title, extract_rating_from_html(resp.text)
 
 
@@ -216,9 +242,9 @@ def is_retailer(url: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in RETAILERS)
 
 
-def plausible(price: float, target: float | None) -> bool:
-    if not target:  # unknown target (market lookup for a chat-added product)
-        return price >= 100
+def plausible(price: float, target: float | None = None) -> bool:
+    if not target:  # market discovery is independent of user target; allow low-priced items like Tata Salt (₹28)
+        return price >= 10
     return target * PLAUSIBLE_LOW <= price <= target * PLAUSIBLE_HIGH
 
 
@@ -245,22 +271,35 @@ def name_matches(product_name: str, text: str, threshold: float = 0.6) -> bool:
     return hits / len(tokens) >= threshold
 
 
-def ddg_text(query: str, max_results: int = 8, region: str = "in-en") -> list[dict]:
+def ddg_text(query: str, max_results: int = 8, region: str = "in-en", metrics: dict | None = None) -> list[dict]:
     for attempt in range(2):
+        if metrics is not None:
+            metrics["search_requests"] += 1
         try:
             try:
                 from ddgs import DDGS  # current package name
             except ImportError:
                 from duckduckgo_search import DDGS  # legacy name
-            with DDGS() as ddgs:
+            try:
+                ddgs_ctx = DDGS(timeout=10)
+            except TypeError:
+                ddgs_ctx = DDGS()
+            with ddgs_ctx as ddgs:
                 results = list(ddgs.text(query, region=region, max_results=max_results))
             if results or attempt == 1:
                 return results
+            if metrics is not None:
+                metrics["retries"] += 1
         except Exception as exc:  # search is best-effort; never crash the run
-            if attempt == 1:
+            if attempt == 0:
+                if metrics is not None:
+                    metrics["retries"] += 1
+            else:
+                if metrics is not None:
+                    metrics["errors"] += 1
                 log.warning("search failed for %r: %s", query, exc)
                 return []
-        time.sleep(2)
+        time.sleep(1.5)
     return []
 
 
@@ -288,19 +327,30 @@ def _unpack_fetch(res) -> tuple[float | None, str, float | None]:
     return res[0], res[1], None
 
 
-def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_page_price) -> list[Observation]:
+def _call_with_metrics(fn, *args, metrics: dict | None = None):
+    if metrics is not None:
+        try:
+            return fn(*args, metrics=metrics)
+        except TypeError:
+            pass
+    return fn(*args)
+
+
+def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_page_price,
+                         metrics: dict | None = None) -> list[Observation]:
+    """Discover market prices independently of user's target_price."""
     observations: list[Observation] = []
 
     for url in product.urls:  # URLs you supplied are trusted: no name matching
-        price, _, rating = _unpack_fetch(fetch_fn(url))
-        if price and plausible(price, product.target_price):
+        price, _, rating = _unpack_fetch(_call_with_metrics(fetch_fn, url, metrics=metrics))
+        if price and plausible(price, None):
             observations.append(Observation(store_name(url), price, url, "page", rating))
 
     if observations:  # direct URL(s) already gave a page-verified price; skip DDG to avoid rate limits
         return observations
 
     page_fetches = 0
-    for result in search_fn(product.query):
+    for result in _call_with_metrics(search_fn, product.query, metrics=metrics):
         url = result.get("href", "")
         if not url or url in product.urls or not is_retailer(url):
             continue
@@ -309,11 +359,11 @@ def collect_observations(product: Product, search_fn=ddg_text, fetch_fn=fetch_pa
             continue
         if not _is_listing_page(url) and page_fetches < MAX_PAGE_FETCHES:
             page_fetches += 1
-            price, title, rating = _unpack_fetch(fetch_fn(url))
-            if price and plausible(price, product.target_price) and name_matches(product.name, title or text):
+            price, title, rating = _unpack_fetch(_call_with_metrics(fetch_fn, url, metrics=metrics))
+            if price and plausible(price, None) and name_matches(product.name, title or text):
                 observations.append(Observation(store_name(url), price, url, "page", rating))
                 continue
-        snippet_prices = [p for p in extract_prices(text) if plausible(p, product.target_price)]
+        snippet_prices = [p for p in extract_prices(text) if plausible(p, None)]
         if snippet_prices:
             observations.append(Observation(store_name(url), min(snippet_prices), url, "snippet"))
     return observations

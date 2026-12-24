@@ -95,8 +95,8 @@ def test_track_with_target_adds_and_checks(env):
 def test_track_without_target_uses_market_price(env):
     say, replies, config, _ = env
     say("Sony WH-1000XM5")
-    assert json.loads(config.read_text())["products"][0]["target_price"] == 21600  # 90% of 23,990, rounded
-    assert any("10% lower" in r for r in replies)
+    assert json.loads(config.read_text())["products"][0]["target_price"] is None
+    assert any("Recommended buy price: ₹21,600" in r for r in replies)
 
 
 def test_unknown_product_is_not_added(tmp_path):
@@ -220,7 +220,7 @@ def test_pasting_link_directly_tracks_product_and_url(env):
     assert len(data) == 1
     assert data[0]["name"] == "Sony WH-1000XM5 Headphones"
     assert data[0]["urls"] == ["https://www.amazon.in/dp/B09XS7JWHH"]
-    assert data[0]["target_price"] == 21600
+    assert data[0]["target_price"] is None
 
     say("Boat Airdopes 141 https://www.flipkart.com/p/12345 under 1500")
     data = json.loads(config.read_text())["products"]
@@ -298,3 +298,45 @@ def test_comma_input_variants_and_similar_flow(tmp_path):
     assert "Recommended buy price: ₹22,500" in joined
     assert "Your target (₹22,000)" in joined
     assert "Retaining Sony WH-1000XM5" in joined
+
+
+def test_round2_input_validation_and_single_discovery_without_auto_target(tmp_path):
+    conn = pa.connect(tmp_path / "t.db")
+    config = tmp_path / "products.json"
+    net_calls = []
+
+    def fail_if_called(*args, **kwargs):
+        net_calls.append(args)
+        return []
+
+    for bad in ("Sony WH-1000XM5, -500", "Sony WH-1000XM5, abc", "123456"):
+        replies = []
+        pa.handle_text(conn, config, bad, replies.append,
+                       search_fn=fail_if_called, fetch_fn=fail_if_called,
+                       use_llm=False, dry_run=True, pause=0)
+        assert net_calls == []
+        assert not config.exists()
+
+    # Nonexistent product is not added and never splits trailing digits
+    replies = []
+    pa.handle_text(conn, config, "xyzproduct123456", replies.append,
+                   search_fn=lambda q, max_results=8: [], fetch_fn=lambda u: (None, "", None),
+                   use_llm=False, dry_run=True, pause=0)
+    assert not config.exists()
+    assert any("couldn't find" in r.lower() for r in replies)
+
+    # Model number with digits preserved & single market discovery & target_price stays None
+    search_calls = []
+    replies = []
+    pa.handle_text(
+        conn, config, "Philips OneBlade QP1424/10", replies.append,
+        search_fn=lambda q, max_results=8: search_calls.append(q) or [
+            {"href": "https://www.amazon.in/dp/P", "title": "Philips OneBlade QP1424/10", "body": ""}
+        ],
+        fetch_fn=lambda u: (1499.0, "Philips OneBlade QP1424/10", 4.4),
+        use_llm=False, dry_run=True, pause=0,
+    )
+    assert len(search_calls) == 1
+    saved = json.loads(config.read_text())["products"]
+    assert saved[0]["name"] == "Philips OneBlade QP1424/10"
+    assert saved[0]["target_price"] is None

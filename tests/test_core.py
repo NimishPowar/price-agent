@@ -441,3 +441,33 @@ def test_recommend_buying_price_and_similar_filtering():
     )
     assert res_empty["fallback_to_original"] is True
     assert "Retaining Sony WH-1000XM5" in pa.format_similar_section(res_empty, "Sony WH-1000XM5")
+
+
+def test_market_discovery_independent_of_target_and_allows_low_grocery_prices(tmp_path):
+    assert pa.plausible(28.0, None) is True
+    prod = pa.Product("Sony WH-1000XM5", target_price=1000.0)
+    obs = pa.collect_observations(
+        prod,
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+        fetch_fn=lambda u: (23499.0, "Sony WH-1000XM5", 4.5),
+    )
+    assert len(obs) == 1 and obs[0].price == 23499.0
+
+    # Deduplication in save_observations + Round 3 monitoring CSV
+    conn = pa.connect(tmp_path / "t.db")
+    dup_obs = [
+        pa.Observation("amazon.in", 23499.0, "https://www.amazon.in/dp/X", "page", 4.5),
+        pa.Observation("amazon.in", 23499.0, "https://www.amazon.in/dp/X", "page", 4.5),
+    ]
+    pa.save_observations(conn, "2026-12-24T23:00:00", "Sony WH-1000XM5", dup_obs, dup_obs[0])
+    assert conn.execute("SELECT COUNT(*) FROM prices").fetchone()[0] == 1
+
+    csv_path = tmp_path / "r3.csv"
+    pa.run_all(
+        conn, [pa.Product("Sony WH-1000XM5", target_price=None)],
+        dry_run=True, use_llm=False, pause=0,
+        search_fn=lambda q, max_results=8: [{"href": "https://www.amazon.in/dp/X", "title": "Sony WH-1000XM5", "body": ""}],
+        fetch_fn=lambda u: (23499.0, "Sony WH-1000XM5", 4.5),
+        monitor_csv=csv_path,
+    )
+    assert csv_path.exists() and "23499.0" in csv_path.read_text(encoding="utf-8")

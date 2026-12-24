@@ -118,9 +118,10 @@ def format_alert(product: Product, best, stats: dict, verdict: dict) -> str:
         tag = " (New recorded low!)"
     elif stats.get("n", 0) >= 5 and stats.get("vs_median_pct", 0) <= -10.0:
         tag = f" ({abs(stats['vs_median_pct']):.0f}% below median!)"
+    tgt_part = f" (target ₹{product.target_price:,.0f})" if product.target_price else ""
     lines = [
         f"{verdict['verdict']}: {product.name}{tag}",
-        f"Price: ₹{best.price:,.0f} at {best.store} (target ₹{product.target_price:,.0f})",
+        f"Price: ₹{best.price:,.0f} at {best.store}{tgt_part}",
     ]
     if stats.get("n"):
         lines.append(f"Recorded low: ₹{stats['low']:,.0f} | median: ₹{stats['median']:,.0f}")
@@ -131,11 +132,11 @@ def format_alert(product: Product, best, stats: dict, verdict: dict) -> str:
     return "\n".join(lines)
 
 
-def should_alert(price: float, target: float, verdict: str, source: str = "page", stats: dict | None = None) -> bool:
+def should_alert(price: float, target: float | None, verdict: str, source: str = "page", stats: dict | None = None) -> bool:
     """Only page-verified prices may trigger alerts (target hit, BUY NOW, new low, or >=10% below median)."""
     if source != "page":
         return False
-    if price <= target or verdict == "BUY NOW":
+    if (target is not None and price <= target) or verdict == "BUY NOW":
         return True
     if stats:
         if stats.get("n", 0) >= 3 and price < stats["low"]:

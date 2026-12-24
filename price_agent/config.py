@@ -76,7 +76,7 @@ def load_env(path: Path = BASE_DIR / ".env") -> None:
 @dataclass
 class Product:
     name: str
-    target_price: float
+    target_price: float | None = None
     query: str = ""
     urls: tuple = ()
     paused: bool = False
@@ -108,8 +108,9 @@ def load_products(path: Path = CONFIG_PATH) -> list[Product]:
     data = json.loads(path.read_text(encoding="utf-8"))
     products = []
     for item in data.get("products", []):
-        target = float(item["target_price"])
-        if target <= 0:
+        raw_target = item.get("target_price")
+        target = float(raw_target) if raw_target is not None else None
+        if target is not None and target <= 0:
             raise ValueError(f"target_price must be positive for {item.get('name')}")
         name = item["name"].strip()
         products.append(Product(
@@ -141,8 +142,10 @@ def parse_product_line(line: str) -> dict | None:
     return {"name": parts[0], "target_price": parse_target(parts[1]), "urls": urls}
 
 
-def add_product(path: Path, name: str, target: float, urls=()) -> str:
+def add_product(path: Path, name: str, target: float | None = None, urls=()) -> str:
     """Add or update (matched by name, case-insensitive). Returns 'added' or 'updated'."""
+    if target is not None and target <= 0:
+        raise ValueError("target_price must be positive")
     data = _read_config(path)
     products = data.setdefault("products", [])
     for item in products:

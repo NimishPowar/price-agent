@@ -59,10 +59,24 @@ def connect(db_path: Path = DB_PATH) -> sqlite3.Connection:
 
 
 def save_observations(conn, run_ts: str, product: str, observations: list, best, suspect: bool = False) -> None:
+    if not observations:
+        return
+    seen = set()
+    rows = []
+    for o in observations:
+        if not o.price or o.price <= 0:
+            continue
+        key = (o.store, o.url, o.price)
+        if key in seen and o is not best:
+            continue
+        seen.add(key)
+        rows.append((run_ts, product, o.store, o.price, o.url, o.source,
+                     1 if o is best else 0, 1 if (suspect and o is best) else 0))
+    if not rows:
+        return
     conn.executemany(
         "INSERT INTO prices(run_ts, product, store, price, url, source, is_best, suspect) VALUES (?,?,?,?,?,?,?,?)",
-        [(run_ts, product, o.store, o.price, o.url, o.source, 1 if o is best else 0,
-          1 if (suspect and o is best) else 0) for o in observations],
+        rows,
     )
     conn.commit()
 

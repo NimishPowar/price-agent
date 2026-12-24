@@ -1,0 +1,1 @@
+timestamp,run_id,product,retailer,source_url,retrieved_price,verification_status,search_request_count,retries,errors,history_count,history_low,history_median,recommended_buying_price,verdict,response_time,failure_reason

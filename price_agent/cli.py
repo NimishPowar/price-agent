@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import time
 from datetime import datetime
 from pathlib import Path
 
-from .collectors import collect_observations, ddg_text, fetch_page_price, get_event_context, pick_best
+from .collectors import collect_observations, ddg_text, fetch_page_details, get_event_context, pick_best
 from .config import (
+    BASE_DIR,
     CONFIG_PATH,
     FAILURE_NOTIFY_STREAK,
     SUDDEN_DROP_RATIO,
@@ -68,14 +70,45 @@ def _unverified_cooldown_allows(conn, product: str, now: datetime, hours: int = 
     return True
 
 
-def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
-                    search_fn=ddg_text, fetch_fn=fetch_page_price, now: datetime | None = None,
-                    sale_cache: dict | None = None, has_user_target: bool = True) -> dict:
-    now = now or datetime.now()
-    run_ts = now.isoformat(timespec="seconds")
-    log.info("Checking %s (target ₹%s)", product.name, f"{product.target_price:,.0f}")
+ROUND3_CSV = BASE_DIR / "testing" / "results" / "round3_monitoring_results.csv"
+ROUND3_FIELDS = [
+    "timestamp", "run_id", "product", "retailer", "source_url",
+    "retrieved_price", "verification_status", "search_request_count",
+    "retries", "errors", "history_count", "history_low", "history_median",
+    "recommended_buying_price", "verdict", "response_time", "failure_reason",
+]
 
-    observations = collect_observations(product, search_fn, fetch_fn)
+
+def _append_round3_rows(csv_path: Path, rows: list[dict]) -> None:
+    if not rows:
+        return
+    try:
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+        with csv_path.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=ROUND3_FIELDS)
+            if write_header:
+                writer.writeheader()
+            writer.writerows(rows)
+    except OSError as exc:
+        log.warning("Failed to append Round 3 monitoring CSV: %s", exc)
+
+
+def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
+                    search_fn=ddg_text, fetch_fn=fetch_page_details, now: datetime | None = None,
+                    sale_cache: dict | None = None, has_user_target: bool | None = None,
+                    observations: list | None = None, run_id: str = "") -> dict:
+    now = now or datetime.now()
+    t_start = time.perf_counter()
+    run_ts = now.isoformat(timespec="seconds")
+    if has_user_target is None:
+        has_user_target = product.target_price is not None
+    tgt_str = f"₹{product.target_price:,.0f}" if product.target_price else "none"
+    log.info("Checking %s (target %s)", product.name, tgt_str)
+
+    metrics = {"search_requests": 0, "retries": 0, "errors": 0, "attempts": []}
+    if observations is None:
+        observations = collect_observations(product, search_fn, fetch_fn, metrics=metrics)
     best = pick_best(observations)
     if best is None:
         log.warning("No usable price found for %s", product.name)
@@ -86,7 +119,21 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
         if streak >= FAILURE_NOTIFY_STREAK and streak % FAILURE_NOTIFY_STREAK == 0 and not dry_run:
             notify(f"Price Agent: '{product.name}' failed to get a usable price {streak} runs in a row. "
                    "Send /url <item> <link> in Telegram to add a direct link.")
-        return {"product": product.name, "price": None, "verdict": "WAIT", "alerted": False}
+        elapsed = round(time.perf_counter() - t_start, 2)
+        hist = history_prices(conn, product.name, now=now)
+        st = compute_stats(0, hist) if hist else {"n": 0}
+        mon_rows = []
+        for att in metrics["attempts"] or [{"retailer": "", "url": "", "price": "", "status": "no_price", "reason": "No usable price retrieved"}]:
+            mon_rows.append({
+                "timestamp": run_ts, "run_id": run_id, "product": product.name,
+                "retailer": att["retailer"], "source_url": att["url"], "retrieved_price": att["price"],
+                "verification_status": att["status"], "search_request_count": metrics["search_requests"],
+                "retries": metrics["retries"], "errors": metrics["errors"],
+                "history_count": st.get("n", 0), "history_low": st.get("low", ""), "history_median": st.get("median", ""),
+                "recommended_buying_price": "", "verdict": "WAIT", "response_time": elapsed,
+                "failure_reason": att["reason"],
+            })
+        return {"product": product.name, "price": None, "verdict": "WAIT", "alerted": False, "monitoring_rows": mon_rows}
 
     prev_suspect = last_suspect_row(conn, product.name)
     history = history_prices(conn, product.name, now=now)
@@ -166,20 +213,48 @@ def process_product(conn, product: Product, *, dry_run=False, use_llm=True,
                  rules_verdict=rules["verdict"])
     log.info("%s -> %s @ ₹%s (%s, %s) | %s", product.name, verdict["verdict"], f"{best.price:,.0f}",
              best.store, engine, verdict["reason"])
+    elapsed = round(time.perf_counter() - t_start, 2)
+    mon_rows = []
+    for o in observations:
+        mon_rows.append({
+            "timestamp": run_ts, "run_id": run_id, "product": product.name,
+            "retailer": o.store, "source_url": o.url, "retrieved_price": o.price,
+            "verification_status": "page-verified" if o.source == "page" else "snippet",
+            "search_request_count": metrics["search_requests"],
+            "retries": metrics["retries"], "errors": metrics["errors"],
+            "history_count": stats.get("n", 0), "history_low": stats.get("low", ""),
+            "history_median": stats.get("median", ""), "recommended_buying_price": rec_price,
+            "verdict": verdict["verdict"], "response_time": elapsed, "failure_reason": "",
+        })
+    for att in metrics["attempts"]:
+        mon_rows.append({
+            "timestamp": run_ts, "run_id": run_id, "product": product.name,
+            "retailer": att["retailer"], "source_url": att["url"], "retrieved_price": att["price"],
+            "verification_status": att["status"], "search_request_count": metrics["search_requests"],
+            "retries": metrics["retries"], "errors": metrics["errors"],
+            "history_count": stats.get("n", 0), "history_low": stats.get("low", ""),
+            "history_median": stats.get("median", ""), "recommended_buying_price": rec_price,
+            "verdict": verdict["verdict"], "response_time": elapsed, "failure_reason": att["reason"],
+        })
     return {"product": product.name, "price": best.price, "verdict": verdict["verdict"], "alerted": alerted,
             "source": best.source, "store": best.store, "recommended_price": rec_price,
-            "reason": verdict["reason"], "stats": stats}
+            "reason": verdict["reason"], "stats": stats, "monitoring_rows": mon_rows}
 
 
 def run_all(conn, products: list[Product], *, dry_run=False, use_llm=True, pause: float = 4,
-            search_fn=ddg_text, fetch_fn=fetch_page_price) -> list[dict]:
+            search_fn=ddg_text, fetch_fn=fetch_page_details, monitor_csv: Path | None = None) -> list[dict]:
     results = []
     active = [p for p in products if not p.paused]
     sale_cache: dict = {}
+    run_id = datetime.now().strftime("run-%Y%m%d-%H%M%S")
     for index, product in enumerate(active):
         try:
-            results.append(process_product(conn, product, dry_run=dry_run, use_llm=use_llm,
-                                           search_fn=search_fn, fetch_fn=fetch_fn, sale_cache=sale_cache))
+            res = process_product(conn, product, dry_run=dry_run, use_llm=use_llm,
+                                  search_fn=search_fn, fetch_fn=fetch_fn,
+                                  sale_cache=sale_cache, run_id=run_id)
+            results.append(res)
+            if monitor_csv is not None:
+                _append_round3_rows(monitor_csv, res.get("monitoring_rows", []))
         except Exception:
             log.exception("Unhandled error while processing %s", product.name)
             results.append({"product": product.name, "price": None, "verdict": "WAIT", "alerted": False})
@@ -218,8 +293,9 @@ def list_products(conn, path: Path) -> None:
             (item["name"],),
         ).fetchone()
         last = f"₹{row['price']:,.0f}" if row else "-"
+        tgt = f"₹{item['target_price']:>8,.0f}" if item.get("target_price") else "       -"
         suffix = " [paused]" if item.get("paused") else ""
-        print(f"{i:>2}  {(item['name'] + suffix)[:38]:<38} ₹{item['target_price']:>8,.0f}  {last:>10}")
+        print(f"{i:>2}  {(item['name'] + suffix)[:38]:<38} {tgt}  {last:>10}")
 
 
 def show_history(conn, name: str) -> None:
@@ -316,6 +392,7 @@ def main(argv=None) -> int:
     if not products:
         log.warning("No products tracked yet. Message your Telegram bot a product name, or use --add.")
         return 0
-    run_all(conn, products, dry_run=args.dry_run, use_llm=not args.no_llm)
+    run_all(conn, products, dry_run=args.dry_run, use_llm=not args.no_llm,
+            monitor_csv=None if args.dry_run else ROUND3_CSV)
     maybe_send_weekly_digest(conn, args.config, dry_run=args.dry_run)
     return 0

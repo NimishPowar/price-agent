@@ -2,30 +2,53 @@
   "products": [
     {
       "name": "Sony WH-1000XM5",
-      "target_price": 22000.0,
+      "target_price": null,
       "urls": []
     },
     {
-      "name": "Samsung S25 ultra",
-      "target_price": 99000.0,
+      "name": "iPhone 16 128GB",
+      "target_price": null,
       "urls": []
     },
     {
-      "name": "Iphone 18 pro",
-      "target_price": 110000.0,
+      "name": "Samsung Galaxy S24 Ultra 256GB",
+      "target_price": null,
       "urls": []
     },
     {
-      "name": "Samsung A56 5G",
-      "target_price": 38000.0,
+      "name": "Logitech MX Master 3S",
+      "target_price": null,
       "urls": []
     },
     {
-      "name": "Ant Esports Universe Keyboard & Gaming Mouse Pad (Black) Pri",
-      "target_price": 2200.0,
-      "urls": [
-        "https://blinkit.com/prn/x/prid/566648"
-      ]
+      "name": "Samsung T7 1TB Portable SSD",
+      "target_price": null,
+      "urls": []
+    },
+    {
+      "name": "Philips OneBlade QP1424/10",
+      "target_price": null,
+      "urls": []
+    },
+    {
+      "name": "Dove Intense Repair Shampoo 650ml",
+      "target_price": null,
+      "urls": []
+    },
+    {
+      "name": "Nivea Men Fresh Active Deodorant 150ml",
+      "target_price": null,
+      "urls": []
+    },
+    {
+      "name": "Tata Salt 1kg",
+      "target_price": null,
+      "urls": []
+    },
+    {
+      "name": "Surf Excel Matic Front Load 2kg",
+      "target_price": null,
+      "urls": []
     }
   ]
 }

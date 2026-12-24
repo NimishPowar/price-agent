@@ -57,13 +57,22 @@ def compute_stats(current: float, history: list[float]) -> dict:
     }
 
 
+def evaluate_budget(price: float, target: float | None) -> str | None:
+    if target is None or target <= 0:
+        return None
+    diff = abs(target - price)
+    if price <= target:
+        return f"Within your budget of ₹{target:,.0f} (₹{diff:,.0f} under)"
+    return f"Above your budget of ₹{target:,.0f} (₹{diff:,.0f} over)"
+
+
 def recommend_buying_price(current: float, stats: dict) -> float:
     """Deterministically compute a recommended buying price in Python."""
     if stats.get("n", 0) >= 3:
         raw = min(stats["low"] * 1.03, stats["median"] * 0.90, current)
     else:
         raw = current * 0.90
-    step = 100 if raw >= 1000 else 10
+    step = 100 if raw >= 1000 else (10 if raw >= 100 else 1)
     return float(max(step, round(raw / step) * step))
 
 
@@ -101,15 +110,15 @@ def build_prompt(product: Product, best, stats: dict, past: list, events: str, n
         for r in past
     ) or "none"
     rec = recommended_price or recommend_buying_price(best.price, stats)
-    target_line = f"₹{product.target_price:,.0f}" if (has_user_target and product.target_price > 0) else "not provided"
-    return f"""You are a careful Indian-market shopping advisor. Decide BUY NOW or WAIT.
+    budget_note = evaluate_budget(best.price, product.target_price if has_user_target else None)
+    return f"""You are a careful Indian-market shopping advisor. Decide BUY NOW or WAIT based on market value and timing.
 Use ONLY the evidence below. Do not invent sale dates or prices. If evidence is thin, say so and lean WAIT.
 
 Today: {now.strftime('%d %B %Y')}
 Product: {product.name}
-User target price: {target_line}
-Agent recommended buying price: ₹{rec:,.0f}
 Current best price: ₹{best.price:,.0f} at {best.store} (source: {best.source})
+Agent recommended buying price: ₹{rec:,.0f}
+User budget check (separate from market timing): {budget_note or 'no user budget set'}
 Price statistics: {stat_text}
 Previous verdicts:
 {past_text}
@@ -117,8 +126,8 @@ Web results about upcoming sales / successor launches:
 {events}
 
 Rules:
-- BUY NOW if price is at/below the target (or recommended price if no target) and no clearly better deal is likely within ~14 days.
-- WAIT if price is above target/recommended price, or a major sale/successor launch within ~14 days is likely to cut the price.
+- BUY NOW if price is at/below the recommended buying price (or a strong historical deal) and no clearly better deal is likely within ~14 days.
+- WAIT if price is above the recommended buying price without strong deal evidence, or a major sale/successor launch within ~14 days is likely to cut the price.
 - Keep "reason" under 40 words.
 
 Reply with JSON only:
