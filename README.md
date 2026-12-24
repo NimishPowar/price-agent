@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/NimishPowar/price-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/NimishPowar/price-agent/actions/workflows/tests.yml)
 
-A zero-cost Python agent that tracks product prices on Indian e-commerce sites, keeps a local price history in SQLite, asks Gemini whether to **BUY NOW** or **WAIT**, and sends alerts to Telegram (or WhatsApp via CallMeBot). You add products just by chatting with your bot. It runs from Windows Task Scheduler and uses no CPU or RAM between runs.
+A zero-cost Python purchasing decision & price-tracking agent for Indian e-commerce (**Amazon India, Flipkart, and Blinkit**). It tracks local price history in SQLite, computes deterministic statistics and a recommended buying price, asks Gemini whether to **BUY NOW** or **WAIT**, optionally discovers cheaper `>3.5★` alternatives, and sends alerts via Telegram (or WhatsApp via CallMeBot). It runs from Windows Task Scheduler and uses no CPU or RAM between runs.
 
 ```
 products.json ─► collect prices ─► SQLite history ─► stats (low/median/percentile)
@@ -38,17 +38,18 @@ Then just message the bot:
 
 | You send | What happens |
 |---|---|
-| `Sony WH-1000XM5 under 22000` | Tracks it with a ₹22,000 target and checks it right away |
-| `I'm looking for iPhone 15 below 60k` | Same; understands `k` and `lakh` |
-| `Boat Airdopes 141` or a product URL | No price given: finds the market price and sets the target 10% below it |
+| `Sony WH-1000XM5` | Tracks it (no user target), calculates a recommended buying price, and checks right away |
+| `Sony WH-1000XM5, 22000` (or `under 22000`) | Tracks it and evaluates your ₹22,000 budget separately from market timing |
+| `Sony WH-1000XM5, similar` | Runs the check and discovers cheaper `>3.5★` alternatives by category specs |
+| `Sony WH-1000XM5, 22000, similar` | Complete workflow: price check, budget evaluation, and alternative discovery |
 | several lines in one message | Tracks each one (up to 8 per message) |
 | `/list`, `/target 2 20000`, `/url 2 <link>` | Show items, change a target, attach a direct product URL |
-| `/history 2`, `/chart 2`, `/digest` | Recent prices, price history PNG chart, weekly summary & store health |
+| `/history 2`, `/chart 2`, `/digest`, `/ok 2` | Recent prices, PNG chart, weekly summary & store health, confirm unverified price |
 | `/pause 2`, `/resume 2`, `/remove 2`, `/check` | Pause/resume tracking, stop tracking, check all prices now |
 
 Only the chat id in `TELEGRAM_CHAT_ID` is obeyed. Messages from anyone else are ignored.
 
-Messages are picked up by a short job every 10 minutes (`setup_tasks.ps1` creates it), so replies are not instant. For instant replies while your PC is on, run `python price_agent.py --listen` in a terminal.
+Messages are picked up by a short job every 1 minute (`setup_tasks.ps1` creates it), so replies arrive within ~1 minute. For instant replies while your PC is on, run `python price_agent.py --listen` in a terminal.
 
 Products are stored in `products.json`, which the chat and the command line both edit. You can also use `--add`, `--import-file`, `--list` and `--remove` (see `python price_agent.py --help`).
 
@@ -67,7 +68,7 @@ Logs go to `price_agent.log`. Data is in `price_tracker.db` (tables: `prices`, `
 ## Schedule it
 
 ```powershell
-.\setup_tasks.ps1        # 09:00 and 19:00 price checks + a Telegram inbox check every 10 minutes
+.\setup_tasks.ps1        # 09:00 and 19:00 price checks + a Telegram inbox check every 1 minute
 Start-ScheduledTask -TaskName PriceAgent-Morning   # test, then read price_agent.log
 ```
 
@@ -80,14 +81,14 @@ pip install pytest
 pytest
 ```
 
-The tests are fully offline (fake search and fetch functions) and cover price parsing, stats, verdict parsing, alert cooldown, the database, and the end-to-end flow.
+The **53 offline tests** use fake search/fetch functions and cover price/rating extraction, input validation, stats, anomaly detection, verdict parsing, alert cooldown, similar-product filtering, database migrations, and Telegram chat flows.
 
 ## Design decisions
 
-- **Statistics come from Python, reasoning comes from the LLM.** Lows, medians and percentiles are computed deterministically. Gemini only gets those numbers plus web evidence about sales and launches, which keeps the numbers out of the model's hands.
-- **LLM failure never breaks a run.** On quota errors or bad JSON the agent tries the next model, then falls back to a rule-based verdict (price at or below target means BUY NOW).
-- **Page prices beat snippet prices.** Prices parsed from a retailer page (JSON-LD, meta tags, Amazon selector) are preferred over prices scraped from search-result text. Every price must be plausible against your target, and the product name must match, which filters out accessories and EMI figures.
-- **Alert cooldown.** The same deal won't message you twice in 24 hours unless the price drops at least 2% more.
+- **Statistics come from Python, reasoning comes from the LLM.** Lows, medians, percentiles, and recommended buying prices are computed deterministically. Gemini only gets those numbers plus web evidence about sales and launches.
+- **LLM failure never breaks a run.** On quota errors or bad JSON the agent tries the next model, then falls back to a deterministic rule-based verdict.
+- **Page prices beat snippet prices; anomaly guard protects deals.** Only `page`-verified prices from supported retailers (with mandatory storage/size token matching) may trigger `BUY NOW` alerts. Downward anomalies (per-store MAD + 40% drop guard + cross-store check) are marked `suspect` until confirmed by a second store, a stable repeat (for 25–40% drops), or `/ok`.
+- **Alert cooldown.** The same deal won't message you twice in 24 hours unless the price drops at least 2% more (with a separate cooldown for unverified notices).
 - **Config via `.env`, no secrets in code.**
 
 ## Known limitations
@@ -106,3 +107,4 @@ The tests are fully offline (fake search and fetch functions) and cover price pa
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Dev setup, testing approach, how to extend it, SQL queries, debugging checklist, gotchas |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Why it is built this way, project status, what is and is not verified |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Next steps in order: first real run, scraping hardening, cleanup, features, resume packaging |
+| [docs/MEASUREMENT_AND_AI_PLAN.md](docs/MEASUREMENT_AND_AI_PLAN.md) | Evaluation plan: labelled extraction set, shadow logging, MAD anomaly eval, backtest |
